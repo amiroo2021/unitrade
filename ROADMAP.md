@@ -3,8 +3,9 @@
 1. **Unified migration — accepted upstream.** All three clients worked in initial manual testing; live placement and cancellation succeeded. This is not all-venue coverage.
 2. **Classic preservation — complete.** Independent direct-route tag retained. Review shared agent fixes individually; do not silently change the preserved product.
 3. **Repository separation — sanitized snapshot.** The public documentation commit is the sole parent of the initial source import; private development milestones are described in [SOURCE.md](SOURCE.md).
-4. **Installation and deployment — proposed below; approval required.** No installer implementation or deployment is part of this documentation release.
-5. **TradeCore — deferred.** A future versioned shared library could hold agents, exchange clients, canonical models and tests. No extraction or web redesign now.
+4. **Installer foundations — checkpointed, not released.** Preserve both products’ existing development work. Pause installer finalization; do not make new installations depend on an unpublished library.
+5. **TradeCore architecture review, then incremental integration.** Review [boundaries, versioning and acceptance gates](TRADECORE-DESIGN.md) before extracting code. Keep product-specific execution authority outside the library.
+6. **Resume installer qualification.** Automatically install each product’s tested TradeCore wheel and locked SDKs; verify install, upgrade and rollback as a single release combination. No production cutover or web redesign is implied.
 
 ## Phase 4 deliverables and approval gates
 
