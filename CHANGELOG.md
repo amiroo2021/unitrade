@@ -12,4 +12,4 @@
 
 ## Unreleased
 
-History-safe source publication, fresh-install automation, selectable frontends and update/restore tooling. See [ROADMAP](ROADMAP.md).
+Fresh-install automation, selectable frontends and update/restore tooling. See [ROADMAP](ROADMAP.md).

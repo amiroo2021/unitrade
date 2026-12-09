@@ -2,7 +2,7 @@
 
 1. **Unified migration — accepted upstream.** All three clients worked in initial manual testing; live placement and cancellation succeeded. This is not all-venue coverage.
 2. **Classic preservation — complete.** Independent direct-route tag retained. Review shared agent fixes individually; do not silently change the preserved product.
-3. **Repository separation — public docs available; source blocked.** Replace production-derived test material and sanitize all affected history, then verify a new source identity, tree equivalence for unaffected paths, regression tests and remote refs. An unsafe commit cannot remain an ancestor. Do not label the docs commit an executable release.
+3. **Repository separation — sanitized snapshot.** The public documentation commit is the sole parent of the initial source import; private development milestones are described in [SOURCE.md](SOURCE.md).
 4. **Installation and deployment — proposed below; approval required.** No installer implementation or deployment is part of this documentation release.
 5. **TradeCore — deferred.** A future versioned shared library could hold agents, exchange clients, canonical models and tests. No extraction or web redesign now.
 

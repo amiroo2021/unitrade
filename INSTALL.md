@@ -1,6 +1,6 @@
 # Installation
 
-**Current limit:** this public branch contains documentation, not runnable UniTrade source. Cloning it is safe; it cannot install a trading service. Do not substitute the Classic `install.sh` or use an unreviewed archive. These instructions describe the existing source-level rehearsal for operators with a separately verified checkout and the checks a future public install must satisfy.
+**Scope:** this branch includes the unified source and its existing isolated rehearsal tools. The inherited `install.sh` is not a turnkey unified deployment. Use a verified checkout and follow the prerequisites below.
 
 ## Choose one product
 
