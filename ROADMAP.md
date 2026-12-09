@@ -4,8 +4,8 @@
 2. **Classic preservation — complete.** Independent direct-route tag retained. Review shared agent fixes individually; do not silently change the preserved product.
 3. **Repository separation — sanitized snapshot.** The public documentation commit is the sole parent of the initial source import; private development milestones are described in [SOURCE.md](SOURCE.md).
 4. **Installer foundations — checkpointed, not released.** Preserve both products’ existing development work. Pause installer finalization; do not make new installations depend on an unpublished library.
-5. **TradeCore architecture review, then incremental integration.** Review [boundaries, versioning and acceptance gates](TRADECORE-DESIGN.md) before extracting code. Keep product-specific execution authority outside the library.
-6. **Resume installer qualification.** Automatically install each product’s tested TradeCore wheel and locked SDKs; verify install, upgrade and rollback as a single release combination. No production cutover or web redesign is implied.
+5. **TradeCore is the single upstream for reusable platform functionality.** Review the [execution port, capability contracts, migration sequence and release gates](TRADECORE-DESIGN.md) and [ownership matrix](TRADECORE-OWNERSHIP.csv). Characterize both products before extracting one slice at a time: domain and venue operations, Telegram workflows and reports, then both existing web applications and their assets. Classic keeps direct authority; UniTrade keeps socket transport, durable admission, recovery and fencing. No parallel shared-source forks, web redesign or large-scale extraction before review.
+6. **Qualify and promote pinned combinations.** Reuse the preserved installers. Each platform fix ships once from TradeCore; each product tests and updates its exact artifact/SDK lock independently. Install automatically into a staged environment with hash verification. Test fresh installs, upgrades and rollback without rewinding journals. Publication is not a live-server update.
 
 ## Phase 4 deliverables and approval gates
 
