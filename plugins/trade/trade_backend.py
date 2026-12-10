@@ -315,21 +315,27 @@ class TradeBackend:
         self._token = None
         self._journal_fault = False
 
-    def start(self, *, write_admission=None, restrict_data_peers=False):
+    def start(self, *, write_admission=None, restrict_data_peers=False, require_custody=False):
         from . import trade_runtime_identity as identity
         if (restrict_data_peers or self.root == identity.STATE or self.runtime_dir == identity.RUNTIME) and write_admission is None:
             raise RuntimeError('managed backend requires peer write admission')
         with self._condition, ExitStack() as cleanup:
             if self._locks is not None:
                 raise RuntimeError('backend already started')
-            authority.private_dir(self.root, create=True)
+            authority.private_dir(self.root, create=not require_custody)
             # Production must be explicitly initialized offline. A caller-supplied
             # empty scratch directory may host a read-only desk, never write authority.
             missing = not self.journal_path.exists()
-            if missing and (self.root == authority.STATE_DIR or any(self.root.iterdir()) or
+            if missing and (require_custody or self.root == authority.STATE_DIR or any(self.root.iterdir()) or
                             (self.runtime_dir.exists() and any(self.runtime_dir.iterdir()))):
                 raise RuntimeError('missing authoritative journal; pristine bootstrap required')
-            cleanup.enter_context(authority.file_lock(self.root / 'owner.lock', fresh=missing))
+            cleanup.enter_context(authority.file_lock(self.root / 'owner.lock', fresh=missing, must_exist=require_custody))
+            if require_custody:
+                # Reboot is not initialization. Never recreate either lock or
+                # infer a legacy owner from a surviving operations journal.
+                with authority.file_lock(self.root/'transition.lock',exclusive=False,must_exist=True):
+                    if authority.load_owner(self.owner_file) is None:
+                        raise RuntimeError('missing existing execution owner')
             if missing and any(entry.name != 'owner.lock' for entry in self.root.iterdir()):
                 raise RuntimeError('missing authoritative journal')
             authority.private_dir(self.runtime_dir, create=True)

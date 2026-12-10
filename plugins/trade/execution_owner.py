@@ -69,10 +69,10 @@ def atomic_private(path, text):
 
 
 @contextmanager
-def file_lock(path, *, exclusive=True, nonblocking=True, fresh=False):
+def file_lock(path, *, exclusive=True, nonblocking=True, fresh=False, must_exist=False):
     private_dir(path.parent)
     try:
-        fd = open_private(path, os.O_CREAT | os.O_RDWR | (os.O_EXCL if fresh else 0))
+        fd = open_private(path, (0 if must_exist else os.O_CREAT) | os.O_RDWR | (os.O_EXCL if fresh else 0))
     except FileExistsError as exc:
         raise RuntimeError('not pristine; use controlled transfer') from exc
     try:

@@ -234,7 +234,7 @@ def control(backend, message, verify):
     return backend.admin_status()
 
 
-def serve(backend=None, runtime=identity.RUNTIME, manifest_path=identity.MANIFEST, stop=None, verify=None):
+def serve(backend=None, runtime=identity.RUNTIME, manifest_path=identity.MANIFEST, stop=None, verify=None, *, require_light=False):
     if backend is None and (runtime!=identity.RUNTIME or manifest_path!=identity.MANIFEST or verify is not None):
         raise ValueError('production backend cannot override its runtime or policy paths')
     if backend is not None and (Path(runtime).resolve()==identity.RUNTIME or
@@ -250,6 +250,7 @@ def serve(backend=None, runtime=identity.RUNTIME, manifest_path=identity.MANIFES
         stop=threading.Event()
         for sig in (signal.SIGTERM,signal.SIGINT): signal.signal(sig,lambda *_:stop.set())
     manifest=identity.origin_json(manifest_path.read_text())
+    if require_light and 'light_runtime' not in manifest: raise RuntimeError('missing lightweight peer policy')
     policy_path = manifest_path.with_name('frontends.json')
     boot_surfaces = identity.required_surfaces(policy_path)
     epoch_id = uuid.uuid4().hex
@@ -292,10 +293,20 @@ def serve(backend=None, runtime=identity.RUNTIME, manifest_path=identity.MANIFES
         # health and the independent admin socket should be reachable.
         guard._configuration()
         admission, readiness_check, fence_check = guard.admit, guard.ready, guard.fenced
+    if 'light_runtime' in manifest:
+        if (backend is not None or verify is not None or runtime!=identity.RUNTIME or manifest_path!=identity.MANIFEST
+                or 'existing_hermes' in manifest or Path(manifest.get('root','')).resolve()!=Path(__file__).resolve().parents[2]):
+            raise RuntimeError('lightweight backend requires canonical custody, build and serving source')
+        from installer.light_admission import Admission
+        guard=Admission(manifest,manifest_path,runtime,boot_epoch,boot_surfaces)
+        guard.startup()
+        admission,readiness_check,fence_check=guard.admit,guard.ready,guard.fenced
     if backend is None:
         backend=TradeBackend(get_tradedesk(),identity.STATE,get_spotdesk(),runtime_dir=runtime,fence_check=fence_check)
     # Lock state before replacing runtime artifacts. Keep managed-mode callers' API unchanged.
-    backend.start(write_admission=admission, **({'restrict_data_peers':True} if 'existing_hermes' in manifest else {}))
+    restrictions={'restrict_data_peers':True} if 'existing_hermes' in manifest or 'light_runtime' in manifest else {}
+    if 'light_runtime' in manifest: restrictions['require_custody']=True
+    backend.start(write_admission=admission, **restrictions)
     admin=runtime/'admin.sock'
     try:
         identity.private_json(runtime/'epoch',epoch_id)
