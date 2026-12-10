@@ -62,7 +62,7 @@ def arguments(argv=None):
     p.add_argument("--tag", help="exact compatible update tag")
     p.add_argument("--wheel-cache", type=Path)
     p.add_argument("--reuse-from", type=Path, metavar="PAIR",
-                   help="prefer a trusted product/worker pair under this product’s releases/<sha> or envs/<name>")
+                   help="reuse a trusted product/worker pair (never download) under this product’s releases/<sha> or envs/<name>")
     return p.parse_args(argv)
 
 
@@ -160,6 +160,22 @@ def readiness(manager, check):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(1)
+
+
+def backend_ready(manager, verify, socket_path=Path('/run/kam-trade-backend/admin.sock')):
+    # The backend listens on admin.sock only after opening custody and creating
+    # its token. Never execute an authenticated probe while it is still booting.
+    deadline = time.monotonic() + 60
+    journal = f'journalctl --system -u {BACKEND} -n 100 --no-pager'
+    while True:
+        state = manager.show('system', BACKEND)
+        if state['ActiveState'] not in ('active', 'activating'):
+            raise RuntimeError(f"{BACKEND} {state['ActiveState']}/{state['SubState']}; see {journal}")
+        if socket_path.is_socket():
+            return verify()  # one authenticated check, not a token-existence test
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'backend did not open its admin socket; see {journal}')
+        time.sleep(0.5)
 
 
 def live(ctx, manager, names, units, plugin):
@@ -490,7 +506,7 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
                     act(("system", name), "enable")
                     act(("system", name), "start")
                     if name == BACKEND:
-                        readiness(manager, lambda: units.verify_backend(ctx))
+                        backend_ready(manager, lambda: units.verify_backend(ctx), fs / 'run/kam-trade-backend/admin.sock')
                 if gwkey in states:
                     act(gwkey, "start")
                 readiness(manager, lambda: live(ctx, manager, names, units, plugin))

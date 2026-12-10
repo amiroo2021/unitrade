@@ -39,18 +39,28 @@ class Process:
     invocation:str
 
 
-def observe(spec):
-    fields='Id LoadState ActiveState SubState MainPID ControlGroup InvocationID NeedDaemonReload FragmentPath DropInPaths UnitFileState'.split()
-    row=properties(spec['scope'],spec['name'],*fields)
-    cg=row['ControlGroup']; pid=int(row['MainPID']); inv=row['InvocationID']
-    fragment=Path(row['FragmentPath'])
-    groups=({'/system.slice/'+spec['name']} if spec['scope']=='system' else
-            {'/user.slice/user-0.slice/user@0.service/'+part+spec['name'] for part in ('','app.slice/')})
-    if (row['Id']!=spec['name'] or row['LoadState']!='loaded' or row['ActiveState']!='active' or row['SubState']!='running'
-        or row['UnitFileState']!='enabled' or row['NeedDaemonReload']!='no' or row['DropInPaths'] or pid<=1 or cg not in groups
-        or not re.fullmatch('[0-9a-f]{32}',inv) or inv=='0'*32 or str(fragment)!=spec['fragment']
-        or hashlib.sha256(trusted(fragment).read_bytes()).hexdigest()!=spec['sha256'] or peer._group(pid)!=cg):
-        raise RuntimeError('service invocation or effective fragment differs')
+def observe(spec, *, boot=False):
+    name,scope=spec['name'],spec['scope']
+    fields='Id LoadState MainPID ControlGroup InvocationID'.split()
+    if not boot: fields += 'ActiveState SubState NeedDaemonReload FragmentPath DropInPaths'.split()
+    row=properties(scope,name,*fields)
+    def require(key, expected, observed, ok=None):
+        if not (expected==observed if ok is None else ok):
+            raise RuntimeError(f'{scope}/{name}: {key}: expected {expected!r}, observed {observed!r}')
+    require('Id',name,row['Id']); require('LoadState','loaded',row['LoadState'])
+    cg=row['ControlGroup']; inv=row['InvocationID']; raw=row['MainPID']
+    require('MainPID','PID > 1',raw,raw.isdecimal() and int(raw)>1)
+    pid=int(raw)
+    groups=(['/system.slice/'+name] if scope=='system' else
+            ['/user.slice/user-0.slice/user@0.service/'+part+name for part in ('','app.slice/')])
+    require('ControlGroup',groups,cg,cg in groups)
+    require('InvocationID','nonzero 32-digit hex',inv,bool(re.fullmatch('[0-9a-f]{32}',inv)) and inv!='0'*32)
+    require('process cgroup',cg,peer._group(pid))
+    if not boot:
+        for key,value in [('ActiveState','active'),('SubState','running'),('NeedDaemonReload','no'),
+                          ('FragmentPath',spec['fragment']),('DropInPaths','')]:
+            require(key,value,row[key])
+        require('fragment SHA-256',spec['sha256'],hashlib.sha256(trusted(Path(row['FragmentPath'])).read_bytes()).hexdigest())
     return Process(pid,identity.generation(pid),cg,inv)
 
 
@@ -70,7 +80,7 @@ class Admission:
         self.manifest,self.path,self.runtime,self.epoch,self.surfaces=manifest,path,runtime,epoch,surfaces
         self.units=manifest['light_runtime']['units']; self.peers={}; self.lock=RLock(); self.live_deployment=None
 
-    def configuration(self):
+    def configuration(self, *, boot=False):
         if (identity.origin_json(trusted(self.path).read_bytes())!=self.manifest or
             identity.required_surfaces(self.path.with_name('frontends.json'))!=self.surfaces):
             raise RuntimeError('serving policy changed; backend restart required')
@@ -83,7 +93,8 @@ class Admission:
         ns.initial_namespaces()
         with ns.manager_peer():
             ns.manager()
-            if observe(self.units['backend']).pid!=os.getpid(): raise RuntimeError('not current backend')
+            current = observe(self.units['backend'], boot=True) if boot else observe(self.units['backend'])
+            if current.pid!=os.getpid(): raise RuntimeError('not current backend')
 
     def inventory(self,*,live):
         helper=Path(__file__).with_name('light_inventory.py')
@@ -92,7 +103,7 @@ class Admission:
                        stdout=subprocess.DEVNULL,timeout=30,check=True)
 
     def startup(self):
-        self.configuration(); self.inventory(live=False)
+        self.configuration(boot=True); self.inventory(live=False)
 
     def _measure(self,role,process):
         self.configuration()

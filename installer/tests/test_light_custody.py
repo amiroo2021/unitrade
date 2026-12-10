@@ -15,7 +15,11 @@ class Custody(TestCase):
             custody(state,run,fresh=True)
             first=(state/'owner.json').read_bytes()
             custody(state,run,fresh=False)
-            with self.assertRaises(RuntimeError): custody(state,run,fresh=True)
+            custody(state,run,fresh=True)  # empty initialized custody from failed first install
+            self.assertEqual((state/'owner.json').read_bytes(),first)
+            with (state/'operations.jsonl').open('ab') as log: log.write(b'nonempty\n')
+            with self.assertRaisesRegex(RuntimeError,'non-pristine'): custody(state,run,fresh=True)
+            self.assertEqual((state/'operations.jsonl').read_bytes(),b'nonempty\n')
             with owner.file_lock(state/'owner.lock'), self.assertRaises(RuntimeError): custody(state,run,fresh=False)
             (state/'operations.jsonl').unlink()
             with self.assertRaises((RuntimeError,FileNotFoundError)): custody(state,run,fresh=False)

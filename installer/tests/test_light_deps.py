@@ -96,7 +96,7 @@ class Dependencies(unittest.TestCase):
             alias = releases/('a'*40); alias.symlink_to(other)
             for hint in (other, alias):
                 with patch.object(deps, 'verify', side_effect=AssertionError), patch.object(deps, '_base', side_effect=RuntimeError('fresh provision')):
-                    with self.assertRaisesRegex(RuntimeError, 'fresh provision'):
+                    with self.assertRaisesRegex(ValueError, 'forbids downloads'):
                         deps.prepare(new, reuse_from=hint)
                 self.assertFalse(list(new.iterdir()))
 

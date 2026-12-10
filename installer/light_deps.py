@@ -177,6 +177,8 @@ def prepare(prefix, hermes_python=None, *, wheel_cache=None, reuse_from=None):
             if accepted:
                 print(f'Reusing verified product + Apex worker at {source}; retain that pair.', flush=True)
                 return result
+    if reuse_from is not None:
+        raise ValueError('No verified same-product dependency pair available; --reuse-from forbids downloads')
     print('No reusable verified pair; installing both pinned environments fresh.', flush=True)
     base, data = _base(hermes_python), catalog()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)

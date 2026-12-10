@@ -34,14 +34,13 @@ def inspect(live):
             spec=units[role]
             if not live and role!='backend':
                 # Frontends are intentionally not yet running at backend-first boot.
-                row=properties(scope,name,'ActiveState','MainPID','SubState')
-                if row=={'ActiveState':'inactive','MainPID':'0','SubState':'dead'}: continue
-            p=observe(spec)
+                if properties(scope,name,'MainPID')['MainPID']=='0': continue
+            p=observe(spec,boot=not live)
             if role=='backend' and p.pid!=os.getppid(): raise RuntimeError('competing backend invocation')
-            groups={p.cgroup}
-            with peer._unit(conn,name,groups) as record:
-                if int(record['MainPID'])!=p.pid or bytes(record['InvocationID']).hex()!=p.invocation:
-                    raise RuntimeError('manager generation changed')
+            if live:
+                with peer._unit(conn,name,{p.cgroup}) as record:
+                    if int(record['MainPID'])!=p.pid or bytes(record['InvocationID']).hex()!=p.invocation:
+                        raise RuntimeError(f'{scope}/{name}: manager generation changed')
             processes[role]=p
     with peer._manager('unix:path=/run/systemd/private',1) as system:
         scan('system',system)
@@ -69,7 +68,7 @@ def inspect(live):
         if any(a.endswith(b'/light_runtime.py') and b in (b'backend',b'webtrade',b'webtrade2') for a,b in zip(args,args[1:])):
             raise RuntimeError('competing standalone lightweight service')
     for role,old_process in processes.items():
-        if observe(units[role])!=old_process: raise RuntimeError('inventory changed')
+        if observe(units[role],boot=not live)!=old_process: raise RuntimeError('inventory changed')
 
 if __name__=='__main__':
     if sys.argv[1:] not in (['live'],['boot']): raise SystemExit('expected boot or live')

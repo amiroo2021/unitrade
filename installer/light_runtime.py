@@ -46,15 +46,21 @@ def verify_web(role):
 def custody(state,runtime,*,fresh):
     from plugins.trade import execution_owner as authority
     from plugins.trade.trade_backend import release_ownership
-    if fresh:
-        if os.path.lexists(state) or os.path.lexists(runtime): raise RuntimeError('existing backend custody or runtime; never reinitialize')
+    if fresh and os.path.lexists(runtime):
+        raise RuntimeError('existing backend runtime; refusing first install')
+    if fresh and not os.path.lexists(state):
         state.mkdir(mode=0o700,exist_ok=False)
         authority.initialize_legacy(state)
         return
     authority.private_dir(state)
     for file in ('owner.lock','transition.lock','operations.jsonl','owner.json'):
         os.close(authority.open_private(state/file,os.O_RDONLY))
-    with authority.file_lock(state/'owner.lock'), authority.transition(state/'owner.json'):
+    with authority.file_lock(state/'owner.lock',must_exist=True), authority.file_lock(state/'transition.lock',must_exist=True):
+        # A failed first install keeps custody. Only an untouched bootstrap can
+        # be reused without a deployment receipt; never reset history or ownership.
+        if fresh and ({p.name for p in state.iterdir()} != {'owner.lock','transition.lock','owner.json','operations.jsonl'}
+                      or (state/'operations.jsonl').stat().st_size != 0):
+            raise RuntimeError('existing non-pristine custody; explicit migration required')
         record=authority.load_owner(state/'owner.json')
         if not record or record['owner']!='legacy': raise RuntimeError('backend incumbent requires deliberate transfer')
         release_ownership(state)
