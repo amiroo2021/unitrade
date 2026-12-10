@@ -105,7 +105,7 @@ class Host:
         if not set(keys)<=data.keys(): raise RuntimeError('unobservable unit: '+name)
         return data
 
-    def fences(self, *, create=False):
+    def fences(self, *, create=False, inspect_pristine=False):
         missing = []
         canonical = set(UNITS.values())
         known = canonical | set(MIGRATED.values()) | {BACK, ('system','trade-web.service')}
@@ -119,6 +119,10 @@ class Host:
                 elif d['UnitFileState'] != 'masked': raise RuntimeError('legacy mask not boot-persistent: '+unit[1])
         allowed={int(self.probe(u)['MainPID']) for u in [BACK,*MIGRATED.values()]} - {0}
         standalone(self.base/'proc',allowed)
+        if inspect_pristine:
+            from release_lifecycle import empty_groups
+            empty_groups({name for _, name in known}, set())
+            return  # Read-only inventory. The locked fresh installation establishes and rechecks persistent masks.
         if missing and not create: raise RuntimeError('legacy boot fence missing')
         for scope,name in missing:
             self.ctl(scope,'mask',name)  # never stop or replace an existing service

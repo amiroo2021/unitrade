@@ -10,6 +10,46 @@ from plugins.trade import execution_owner as auth,trade_runtime_identity as iden
 UNITS={'backend':BACK,**MIGRATED}
 
 
+def inspect_fresh(probe):
+    from pathlib import Path
+    import os
+    h=Host()
+    for path in (STATE,CFG,h.runtime):
+        need(not os.path.lexists(path) or path.resolve()==path and path.is_dir() and not any(path.iterdir()),'nonpristine state/config/runtime; never reinitialize')
+    for role in MIGRATED:
+        for scope in ('system','user'):
+            d=probe((scope,'kam-classic-'+role+'.service'));need(d['LoadState'] in ('masked','not-found') and d['ActiveState']=='inactive' and d['MainPID']=='0','conflicting Classic unit')
+    h.fences(inspect_pristine=True)
+
+
+def pre_stop(rec, probe):
+    from plugins.trade.trade_backend import release_ownership
+    h=Host(); d=probe(BACK)
+    if d['ActiveState']=='active':
+        status=h.admin('status')
+        need(status['mode'] in ('read-only','transferred') and status['live_writes'] is False and status['active']==[] and status['unresolved']==[] and status['journal_fault'] is False,'active or ambiguous operations: reconcile and transfer before maintenance')
+        owner=auth.load_owner(STATE/'owner.json');need(owner and owner['owner']=='legacy','backend ownership not transferred')
+        release_ownership(STATE)
+    else:
+        need(d['ActiveState']=='inactive' and d['SubState']=='dead' and d['MainPID']=='0','backend not demonstrably quiescent')
+        with authority():pass
+
+
+@contextmanager
+def maintenance(rec, probe):
+    # Exclude a concurrent acquire/live RPC from the final status read through stop.
+    if probe(BACK)['ActiveState'] != 'active':
+        with authority():
+            row=probe(BACK);need((row['ActiveState'],row['SubState'],row['MainPID'])==('inactive','dead','0'),'backend changed before stop');yield
+        return
+    import os, fcntl
+    fd=auth.open_private(STATE/'transition.lock',os.O_RDONLY)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        need(probe(BACK)['ActiveState']=='active','backend changed before stop');pre_stop(rec,probe);yield
+    finally:os.close(fd)
+
+
 def fence(fresh,probe):
     for role in MIGRATED:
         for scope in ('system','user'):
@@ -18,7 +58,7 @@ def fence(fresh,probe):
     if fresh:
         for p in (STATE,CFG,host.runtime):need(not p.exists() or not any(p.iterdir()),'nonpristine state/config/runtime; never reinitialize')
     elif probe(BACK)['ActiveState']=='active':
-        status=host.admin('status');need(status['mode']=='read-only' and not status['active'] and not status['journal_fault'],'drain/transfer with backend authority before lifecycle transition')
+        status=host.admin('status');need(status['mode'] in ('read-only','transferred') and not status['active'] and status['journal_fault'] is False,'drain/transfer with backend authority before lifecycle transition')
 
 
 def authority():return offline_authority(Host())

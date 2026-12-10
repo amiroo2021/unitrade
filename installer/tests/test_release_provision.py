@@ -81,6 +81,8 @@ def test_install_update_dispatch_requires_verified_stage(cache, monkeypatch, cmd
         return read(self, *args, **kwargs)
     monkeypatch.setattr(Path, 'read_text', synthetic_read)
     monkeypatch.setattr(manage, 'args', lambda: SimpleNamespace(action=cmd, revision=revision, wheelhouse=house, cache=house.parent if assemble else None, confirm_writers_fenced=True,key_file=base/'key',archive=base/'backup',initialize_pristine=False))
+    import public_lifecycle
+    monkeypatch.setattr(public_lifecycle,'reject_observer',lambda:None)  # synthetic guest; never probe real units
     monkeypatch.setattr(manage, 'BASE', base); monkeypatch.setattr(manage, 'load', lambda f: None)
     monkeypatch.setattr(manage, 'private_dir', lambda path: None); monkeypatch.setattr(manage, 'run', lambda *args: 'kvm')
     monkeypatch.setattr(manage, 'trusted', lambda path: marker); monkeypatch.setattr(manage.os, 'geteuid', lambda: 0)

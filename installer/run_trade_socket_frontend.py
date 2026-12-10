@@ -32,6 +32,9 @@ def main(argv):
         tradespot_wizard.register_serving()
         attest_serving_frontend('telegram-perp')
         attest_serving_frontend('telegram-spot')
+    else:
+        from release_web import serve
+        return serve(argv[0])  # after socket-only origin pinning; no direct execution route
     target,args=targets[argv[0]]; sys.argv=[target,*args]
     runpy.run_module(target,run_name='__main__',alter_sys=True)
 
