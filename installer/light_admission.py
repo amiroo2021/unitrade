@@ -1,26 +1,32 @@
-"""Bind observed manager generations and actual connected peers to native origin reports."""
-from dataclasses import dataclass
-import hashlib
+"""Local socket registration for the public installer. No release-manager attestation."""
 import os
 from pathlib import Path
 import re
-import stat
+import socket
+import struct
 import subprocess
 from threading import RLock
 
-from installer import existing_hermes_peer as peer, release_namespace as ns
-from plugins.trade import backend_admin as admin
-from plugins.trade import trade_runtime_identity as identity
+from plugins.trade import backend_admin as admin, trade_runtime_identity as identity
+
+NAMES = {'backend':'kam-trade-backend.service', 'telegram':'hermes-gateway.service',
+         'webtrade':'kam-socket-webtrade.service', 'webtrade2':'kam-socket-webtrade2.service'}
 
 
-def properties(scope,unit,*keys):
-    if scope not in ('system','user') or not re.fullmatch(r'[a-z0-9@.-]+\.service',unit): raise ValueError('invalid service')
+def _show(scope, names, keys):
+    if scope not in ('system','user') or not all(re.fullmatch(r'[a-z0-9@.-]+\.service',n) for n in names):
+        raise ValueError('invalid service')
     env={'PATH':'/usr/bin:/bin','LC_ALL':'C',**({'XDG_RUNTIME_DIR':'/run/user/0'} if scope=='user' else {})}
-    result=subprocess.run(['/usr/bin/systemctl','--'+scope,'show','--all',unit,*['-p'+key for key in keys]],env=env,
-                          cwd='/',stdin=subprocess.DEVNULL,capture_output=True,timeout=4,text=True,check=True)
-    row=dict(line.split('=',1) for line in result.stdout.splitlines())
-    if row.keys()!=set(keys): raise RuntimeError('incomplete manager observation')
-    return row
+    p=subprocess.run(['/usr/bin/systemctl','--'+scope,'show','--all',*names,*['-p'+k for k in keys]],env=env,
+                     cwd='/',stdin=subprocess.DEVNULL,capture_output=True,timeout=4,text=True)
+    if p.returncode not in (0,4): raise RuntimeError('cannot query '+scope+' service manager')
+    rows=[dict(line.split('=',1) for line in block.splitlines()) for block in p.stdout.strip().split('\n\n')]
+    if len(rows)!=len(names) or any(row.keys()!=set(keys) for row in rows): raise RuntimeError('incomplete service state')
+    return rows
+
+
+def properties(scope, name, *keys):
+    return _show(scope,[name],keys)[0]
 
 
 def trusted(path):
@@ -30,38 +36,6 @@ def trusted(path):
         if st.st_uid!=0 or st.st_mode & 0o022: raise RuntimeError('policy path not administrator-controlled')
     if not path.is_file(): raise RuntimeError('invalid policy file')
     return path
-
-@dataclass(frozen=True)
-class Process:
-    pid:int
-    generation:str
-    cgroup:str
-    invocation:str
-
-
-def observe(spec, *, boot=False):
-    name,scope=spec['name'],spec['scope']
-    fields='Id LoadState MainPID ControlGroup InvocationID'.split()
-    if not boot: fields += 'ActiveState SubState NeedDaemonReload FragmentPath DropInPaths'.split()
-    row=properties(scope,name,*fields)
-    def require(key, expected, observed, ok=None):
-        if not (expected==observed if ok is None else ok):
-            raise RuntimeError(f'{scope}/{name}: {key}: expected {expected!r}, observed {observed!r}')
-    require('Id',name,row['Id']); require('LoadState','loaded',row['LoadState'])
-    cg=row['ControlGroup']; inv=row['InvocationID']; raw=row['MainPID']
-    require('MainPID','PID > 1',raw,raw.isdecimal() and int(raw)>1)
-    pid=int(raw)
-    groups=(['/system.slice/'+name] if scope=='system' else
-            ['/user.slice/user-0.slice/user@0.service/'+part+name for part in ('','app.slice/')])
-    require('ControlGroup',groups,cg,cg in groups)
-    require('InvocationID','nonzero 32-digit hex',inv,bool(re.fullmatch('[0-9a-f]{32}',inv)) and inv!='0'*32)
-    require('process cgroup',cg,peer._group(pid))
-    if not boot:
-        for key,value in [('ActiveState','active'),('SubState','running'),('NeedDaemonReload','no'),
-                          ('FragmentPath',spec['fragment']),('DropInPaths','')]:
-            require(key,value,row[key])
-        require('fragment SHA-256',spec['sha256'],hashlib.sha256(trusted(Path(row['FragmentPath'])).read_bytes()).hexdigest())
-    return Process(pid,identity.generation(pid),cg,inv)
 
 
 def committed(manifest,base=Path('/opt/unitrade')):
@@ -75,96 +49,101 @@ def committed(manifest,base=Path('/opt/unitrade')):
     return row['deployment']
 
 
+def check_named_writers(units,peers):
+    """Check known competing local services, not the entire machine or remote writers."""
+    names=admin.TRADING_UNITS
+    for scope in ('system','user'):
+        if scope=='user' and properties('system','user@0.service','ActiveState','MainPID','ControlGroup')=={
+            'ActiveState':'inactive','MainPID':'0','ControlGroup':''}:
+            # No running user manager. Its boot paths (and standalone/remote writers)
+            # are explicitly covered by the operator's separate writer-fence confirmation.
+            continue
+        gateway=units.get('telegram')
+        if gateway and gateway['scope']==scope:
+            # The reused gateway predates the socket adapter. Its name is not
+            # evidence that an old direct writer was actually replaced.
+            g=properties(scope,gateway['name'],'MainPID','ActiveState','ControlGroup'); pid=int(g['MainPID'])
+            if pid or g['ActiveState'] not in ('inactive','failed') or g['ControlGroup']:
+                if pid<=1 or any((r:=peers.get(s)) is None or r['pid']!=pid or r['generation']!=identity.generation(pid)
+                                  for s in identity.FRONTEND_SURFACES['telegram']):
+                    raise RuntimeError('unobserved current gateway may still be a direct writer')
+        other=names-{u['name'] for u in units.values() if u['scope']==scope}
+        rows=_show(scope,sorted(other),('Id','LoadState','ActiveState','UnitFileState','MainPID','ControlGroup'))
+        if {r['Id'] for r in rows}!=other: raise RuntimeError('incomplete competing writer observation')
+        for r in rows:
+            if (r['LoadState'] not in ('masked','not-found','loaded') or r['ActiveState'] not in ('inactive','failed') or
+                r['UnitFileState'] not in ('','masked','disabled') or r['MainPID']!='0' or r['ControlGroup']):
+                raise RuntimeError('competing writer not fenced: '+scope+'/'+r['Id'])
+
+
 class Admission:
     def __init__(self,manifest,path,runtime,epoch,surfaces):
         self.manifest,self.path,self.runtime,self.epoch,self.surfaces=manifest,path,runtime,epoch,surfaces
-        self.units=manifest['light_runtime']['units']; self.peers={}; self.lock=RLock(); self.live_deployment=None
+        self.units=manifest['light_runtime']['units']; self.peers={}; self.lock=RLock(); self.deployment=None
 
-    def configuration(self, *, boot=False):
+    def policy(self):
+        policy=trusted(self.path.with_name('frontends.json'))
         if (identity.origin_json(trusted(self.path).read_bytes())!=self.manifest or
-            identity.required_surfaces(self.path.with_name('frontends.json'))!=self.surfaces):
-            raise RuntimeError('serving policy changed; backend restart required')
+            identity.required_surfaces(policy)!=self.surfaces): raise RuntimeError('serving policy changed; restart required')
         expected={r for r,s in identity.FRONTEND_SURFACES.items() if set(s)<=self.surfaces}|{'backend'}
         if set(self.units)!=expected: raise RuntimeError('incomplete unit policy')
         for role,spec in self.units.items():
-            name='hermes-gateway.service' if role=='telegram' else 'kam-trade-backend.service' if role=='backend' else f'kam-socket-{role}.service'
-            if spec['name']!=name or spec['scope'] not in (('system','user') if role=='telegram' else ('system',)):
-                raise RuntimeError('invalid unit policy')
-        ns.initial_namespaces()
-        with ns.manager_peer():
-            ns.manager()
-            current = observe(self.units['backend'], boot=True) if boot else observe(self.units['backend'])
-            if current.pid!=os.getpid(): raise RuntimeError('not current backend')
+            if spec['name']!=NAMES[role] or spec['scope'] not in (('system','user') if role=='telegram' else ('system',)):
+                raise RuntimeError('invalid selected service')
 
-    def inventory(self,*,live):
-        helper=Path(__file__).with_name('light_inventory.py')
-        subprocess.run(['/usr/bin/python3','-ISB',str(helper),'live' if live else 'boot'],
-                       env={'PATH':'/usr/bin:/bin','LC_ALL':'C'},cwd='/',stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL,timeout=30,check=True)
+    def pid(self,role):
+        unit=self.units[role]; return int(properties(unit['scope'],unit['name'],'MainPID')['MainPID'])
 
     def startup(self):
-        self.configuration(boot=True); self.inventory(live=False)
+        self.policy()
+        if self.pid('backend')!=os.getpid(): raise RuntimeError('not the current backend MainPID')
 
-    def _measure(self,role,process):
-        self.configuration()
-        if observe(self.units[role])!=process: raise RuntimeError('service process changed')
-        if role=='telegram':
-            from installer.light_gateway import verify_peer
-            conf=self.manifest['light_runtime']
-            verify_peer(Path(self.manifest['root']).parent,Path(conf['profile']),Path(conf['host']),process.pid)
-        selected=set(identity.FRONTEND_SURFACES[role])|{'backend'}
-        def probe(r):
-            p=observe(self.units[r]);return {'MainPID':str(p.pid),'LoadState':'loaded','ActiveState':'active'}
-        reports=admin.verify_migrated(self.manifest,self.runtime,probe=probe,surfaces=selected,epoch=self.epoch)
-        if any(reports[s]['pid']!=process.pid or reports[s]['generation']!=process.generation for s in selected-{'backend'}):
-            raise RuntimeError('serving report from a different generation')
-        if observe(self.units[role])!=process: raise RuntimeError('service generation changed during measurement')
-        self.configuration()
-        return reports
+    def current_epoch(self):
+        return (self.runtime/'epoch').read_text()==self.epoch
+
+    def report(self,surface,pid):
+        return dict(surface=surface,pid=pid,generation=identity.generation(pid),epoch=self.epoch,revision=self.manifest['revision'])
 
     def ready(self):
         with self.lock:
-            self.configuration(); self.inventory(live=False)
-            out=admin.verify_migrated(self.manifest,self.runtime,surfaces={'backend'},epoch=self.epoch)
+            self.startup(); out={'backend':self.report('backend',os.getpid())}
             for role in self.units.keys()-{'backend'}:
-                if role not in self.peers: raise RuntimeError('waiting for frontend socket observation: '+role)
-                process,_=self.peers[role]; out.update(self._measure(role,process))
+                for surface in identity.FRONTEND_SURFACES[role]:
+                    p=self.peers.get(surface)
+                    if (not p or self.pid(role)!=p['pid'] or self.report(surface,p['pid'])!=p or
+                        self.units[role]['name'] not in admin.service_groups(p['pid'])):
+                        raise RuntimeError('waiting for frontend socket registration: '+surface)
+                    out[surface]=p
+            if not self.current_epoch(): raise RuntimeError('backend epoch changed')
             return out
 
     def fenced(self):
         with self.lock:
-            deployment=committed(self.manifest)
-            self.ready(); self.inventory(live=True)
-            if committed(self.manifest)!=deployment or self.live_deployment not in (None,deployment):
-                raise RuntimeError('committed deployment changed')
-            self.live_deployment=deployment
+            self.startup(); deployment=committed(self.manifest)
+            check_named_writers(self.units,self.peers)
+            if (not self.current_epoch() or self.deployment not in (None,deployment) or committed(self.manifest)!=deployment):
+                raise RuntimeError('execution deployment changed')
+            self.deployment=deployment
         return True
 
     def admit(self,conn,desk,*,frontend_only=False,refresh=False,live_write=False):
-        if desk not in ('spot','perp'): return False
-        with peer._peer(conn) as pid, self.lock:
-            group=peer._group(pid)
-            roles=[r for r,s in self.units.items() if r!='backend' and Path(group).name==s['name']]
+        pid,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+        if uid!=os.geteuid() or pid<=1 or desk not in ('spot','perp'): return False
+        with self.lock:
+            groups=admin.service_groups(pid)
+            roles=[r for r,s in self.units.items() if r!='backend' and s['name'] in groups]
             if len(roles)!=1: return False
-            role=roles[0]
-            if role!='telegram' and desk!='perp': return False
-            previous=self.peers.get(role)
-            if frontend_only:
-                current=observe(self.units[role])
-                if current.pid!=pid or current.cgroup!=group or refresh and (not previous or current!=previous[0]): return False
-                reports=self._measure(role,current)
-                if refresh: self.inventory(live=True)
-                self.peers[role]=current,reports
-            else:
-                if not previous: return False
-                current,reports=previous
-                if (current.pid!=pid or current.cgroup!=group or identity.generation(pid)!=current.generation
-                    or (self.runtime/'epoch').read_text()!=self.epoch): return False
-                if live_write:
-                    if committed(self.manifest)!=self.live_deployment: return False
-                    self._measure(role,current); self.inventory(live=True)
-                    if committed(self.manifest)!=self.live_deployment: return False
-                else:
-                    for s in identity.FRONTEND_SURFACES[role]:
-                        if identity.origin_json((self.runtime/f'{s}.{pid}.origins.json').read_bytes())!=reports[s]: return False
-            return peer._group(pid)==group
+            role=roles[0]; surface='telegram-'+desk if role=='telegram' else role
+            if (role!='telegram' and desk!='perp') or self.pid(role)!=pid: return False
+            self.policy()
+            report=self.report(surface,pid)
+            if not self.current_epoch(): return False
+            if not frontend_only and self.peers.get(surface)!=report: return False
+            if live_write:
+                if self.deployment is None or committed(self.manifest)!=self.deployment: return False
+                check_named_writers(self.units,self.peers)
+                if committed(self.manifest)!=self.deployment: return False
+            if (self.pid(role)!=pid or identity.generation(pid)!=report['generation'] or
+                admin.service_groups(pid)!=groups or not self.current_epoch()): return False
+            if frontend_only: self.peers[surface]=report
+            return True

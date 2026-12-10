@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -442,6 +443,15 @@ class TradeBackend:
                     'active': sorted(self._active), 'unresolved': self.active_or_ambiguous(),
                     'journal_fault': self._journal_fault}
 
+    def check_quiescent(self):
+        # The installer can hold transition.lock across this observation and stop.
+        # Never take it in reverse order; never repair, transfer or truncate here.
+        with self._condition:
+            if self._mode!='read-only' or (authority.load_owner(self.owner_file) or {}).get('owner')!='legacy':
+                raise RuntimeError('read-only backend and legacy custody required for update')
+            self._assert_clean()
+            return self.admin_status()
+
     def active_or_ambiguous(self):
         with self._condition:
             return sorted(op for op, row in self._ops.items() if row['state'] in _UNRESOLVED)
@@ -533,7 +543,8 @@ class TradeBackend:
                     raise ValueError('invalid IPC frame')
                 msg = json.loads(raw)
                 token = msg.get('token')
-                if not self._token or not isinstance(token,str) or not hmac.compare_digest(self._token, token):
+                if (self._restrict_data_peers and struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1]!=os.geteuid()
+                        or not self._token or not isinstance(token,str) or not hmac.compare_digest(self._token, token)):
                     body = {'ok':False,'error':'unauthorized'}
                 elif msg.get('method') == 'health':
                     body = {'ok':True,'ready':self._mode not in {'stopped','draining','transferred'},

@@ -7,6 +7,40 @@ import os, socket
 from unittest.mock import patch
 
 class Custody(TestCase):
+    def test_normal_transition_cannot_recreate_missing_lock(self):
+        from plugins.trade import execution_owner as owner
+        with TemporaryDirectory() as d:
+            state=Path(d)/'state';owner.initialize_legacy(state)
+            lock=state/'transition.lock';lock.unlink()
+            with self.assertRaises(FileNotFoundError), owner.transition(state/'owner.json'): pass
+            self.assertFalse(lock.exists())
+
+    def test_public_offline_receipt_never_starts_private_layout(self):
+        from plugins.trade import backend_admin as admin,execution_owner as owner
+        with TemporaryDirectory() as d:
+            root=Path(d);state=root/'state';record=owner.initialize_legacy(state)
+            manifest=root/'build.json';manifest.write_text('{"light_runtime":{}}')
+            with patch.multiple(admin.identity,STATE=state,MANIFEST=manifest),patch.object(admin,'verify_stopped',side_effect=AssertionError('private manager probe')):
+                self.assertEqual(admin.restore_legacy(record['generation'],state=state)['mode'],'legacy')
+                with self.assertRaisesRegex(RuntimeError,'not restore'):admin.restore_legacy(record['generation'],state=state,restore=True)
+                with self.assertRaisesRegex(RuntimeError,'generation'):admin.restore_legacy('not-current',state=state)
+
+    def test_direct_writer_and_backend_hold_incompatible_permanent_locks(self):
+        from plugins.trade import execution_owner as owner
+        from plugins.trade.trade_backend import TradeBackend
+        with TemporaryDirectory() as d:
+            root=Path(d); state=root/'state'; owner.initialize_legacy(state)
+            backend=TradeBackend(None,state,runtime_dir=root/'run')
+            with patch.object(owner,'STATE_DIR',state),owner.desk_gate({'operation':'new_order'}) as denied:
+                self.assertIsNone(denied)
+                with self.assertRaisesRegex(RuntimeError,'another backend or legacy'):backend.start(require_custody=True)
+                self.assertFalse((root/'run/token').exists());self.assertFalse((root/'run/trade.sock').exists())
+            backend.start(require_custody=True)
+            try:
+                with patch.object(owner,'STATE_DIR',state),owner.desk_gate({'operation':'new_order'}) as denied:
+                    self.assertIsNotNone(denied)
+            finally:backend.stop()
+
     def test_offline_init_does_not_reinitialize_old_or_missing_history(self):
         from installer.light_runtime import custody
         from plugins.trade import execution_owner as owner
@@ -58,12 +92,15 @@ class Custody(TestCase):
             backend.start.assert_not_called()
 
     def test_unselected_writer_cannot_be_whitelisted_by_matching_basename(self):
-        from installer.light_inventory import classify
+        from installer import light_admission as adm
         units={'backend':{'scope':'system','name':'kam-trade-backend.service'},
                'webtrade':{'scope':'system','name':'kam-socket-webtrade.service'}}
-        self.assertEqual(classify(units,'system','kam-socket-webtrade.service'),'webtrade')
-        self.assertIsNone(classify(units,'user','kam-socket-webtrade.service'))
-        self.assertIsNone(classify(units,'system','kam-classic-webtrade.service'))
+        def rows(scope,names,keys):
+            if names==['user@0.service']: return [{'ActiveState':'active'}]
+            return [dict(Id=n,LoadState='not-found',UnitFileState='',ActiveState='inactive',ControlGroup='',
+                         MainPID='123' if n=='kam-socket-webtrade.service' else '0') for n in names]
+        with patch.object(adm,'_show',rows),self.assertRaisesRegex(RuntimeError,'user/kam-socket-webtrade'):
+            adm.check_named_writers(units,{})
 
     def test_pending_install_never_qualifies_for_live_enable(self):
         from installer.light_admission import committed
@@ -76,7 +113,7 @@ class Custody(TestCase):
             record['pending']=False;(base/'installed.json').write_text(json.dumps(record));self.assertEqual(committed(manifest,base),'1'*32)
 
     def test_real_authenticated_read_and_confirmed_write_refusal(self):
-        from installer.existing_hermes_peer import _peer
+        import struct
         from plugins.trade.trade_backend import TradeBackend
         from plugins.trade.trade_client import SocketTradeClient
         from plugins.trade.confirmation import ReadOnlyRefusal,apply_confirmation
@@ -86,7 +123,8 @@ class Custody(TestCase):
         # Protocol/engine test, not a claim of registered frontend authority.
         # This fixture never approves any frontend origin, fence, or live write.
         def read_peer(conn,desk,**kwargs):
-            with _peer(conn) as pid:return pid==os.getpid() and desk=='perp' and not kwargs
+            pid,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+            return (pid,uid)==(os.getpid(),os.geteuid()) and desk=='perp' and not kwargs
         with TemporaryDirectory() as d:
             root=Path(d); backend=TradeBackend(FixtureDesk(),root/'state',runtime_dir=root/'run')
             backend.start(write_admission=read_peer,restrict_data_peers=True)

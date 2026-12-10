@@ -1,7 +1,6 @@
 """Stock Telegram registration contracts. No product imports or host source writes."""
 
 import ast
-import hashlib
 import importlib
 import inspect
 import re
@@ -147,7 +146,13 @@ def detect(root, context_class, adapter=None):
         if path.relative_to(root).as_posix() != PATHS[0]:
             raise RuntimeError("pre-migration adapter lacks a proven serving factory")
         anchors(raw)
-    return ("native" if api else "anchored"), cls, hashlib.sha256(raw).hexdigest()
+    return ("native" if api else "anchored"), cls
+
+
+def mount_record(pid, revision):
+    start = Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    return dict(pid=int(pid), start=start, boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                revision=revision)
 
 
 def serving_class(root):

@@ -5,7 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from .light_plugin.compat import source as adapter_source
+from .light_plugin.compat import mount_record
 
 
 def shared_paths(ctx):
@@ -333,71 +333,10 @@ if Path(factory.__code__.co_filename).resolve()!=p/'__init__.py':raise RuntimeEr
     )
 
 
-def verify_peer(release, home, host, pid):
-    """Read-only validation during backend admission; never spawn Hermes or claim readiness."""
-    from types import SimpleNamespace
-
-    source = release / "source"
-    product = "unitrade"
-    slug = product + "-gateway"
-    pkg = home / "plugins" / slug
-    ctx = SimpleNamespace(
-        product=product,
-        source=source,
-        release=release,
-        hermes_home=home,
-        hermes_root=host,
-        venv=release / "product",
-        worker_venv=release / "worker",
-        revision=release.name,
-    )
-    import stat
-
-    def trusted_file(path):
-        for item in (path, *path.parents):
-            info = item.lstat()
-            if stat.S_ISLNK(info.st_mode) or info.st_uid or info.st_mode & 0o022:
-                raise RuntimeError("unsafe plugin evidence path")
-        if not stat.S_ISREG(path.lstat().st_mode):
-            raise RuntimeError("invalid plugin evidence type")
-
-    trusted_file(home / "config.yaml")
-    trusted_file(home / "cache" / (slug + ".mounted.json"))
-    selections = _read(ctx)[1].get("plugins", {})
-    if slug not in selections.get("enabled", []) or slug in selections.get("disabled", []):
-        raise RuntimeError("gateway not enabled")
-    expected_files = _payload(ctx)
-    extras = {p.name for p in pkg.iterdir()} - {p.name for p in expected_files}
-    if extras - {"__pycache__"}:
-        raise RuntimeError("unexpected profile plugin entry")
-    for path, expected in expected_files.items():
-        trusted_file(path)
-        if path.read_bytes() != expected:
-            raise RuntimeError("plugin differs from release")
-    _receipt(ctx, pid, "mounted.json")
-
-
 def verify_running(ctx, pid):
     for path, expected in _payload(ctx).items():
         if path.is_symlink() or path.read_bytes() != expected:
             raise RuntimeError("serving plugin differs from release")
-    _receipt(ctx, pid, "json")
-
-
-def _receipt(ctx, pid, suffix):
-    pkg = ctx.hermes_home / "plugins" / (ctx.product + "-gateway")
-    receipt = pkg.parent.parent / "cache" / (ctx.product + "-gateway." + suffix)
-    import hashlib
-
-    digest = hashlib.sha256(adapter_source(ctx.hermes_root).read_bytes()).hexdigest()
-    data = json.loads(receipt.read_bytes())
-    generation = Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[19]
-    if data != dict(
-        pid=int(pid),
-        adapter_sha256=digest,
-        generation=generation,
-        boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-        binding=json.loads((pkg / "binding.json").read_bytes()),
-        routes=["trade", "tradespot", "callback", "active-text"],
-    ):
+    receipt = ctx.hermes_home / "cache" / (ctx.product + "-gateway.json")
+    if json.loads(receipt.read_bytes()) != mount_record(pid, ctx.revision):
         raise RuntimeError("current gateway has not mounted the selected product")

@@ -59,7 +59,7 @@ class Systemd:
 
     def show(self, scope, name):
         fields = (
-            "LoadState,ActiveState,SubState,UnitFileState,MainPID,User,FragmentPath,DropInPaths"
+            "LoadState,ActiveState,SubState,UnitFileState,MainPID,User,FragmentPath,DropInPaths,ControlGroup"
         )
         res = self.run(scope, "show", "--all", "--property=" + fields, name, check=False)
         row = dict(s.split("=", 1) for s in res.stdout.splitlines() if "=" in s)

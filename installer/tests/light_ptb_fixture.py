@@ -1,11 +1,10 @@
 """Scratch-only, no-polling exercise of the stock Hermes + native PTB application.
 
 Usage: HERMES_TEST_ROOT=... LIGHT_TEST_PREFIX=... python test_light_ptb.py
-Run under an unprivileged fixture or private mount/network namespaces for UniTrade.
+The only backend endpoint is an authenticated socket under the temporary directory.
 """
 
 import asyncio
-import hashlib
 import importlib.util
 import io
 import json
@@ -47,29 +46,14 @@ def update(app, desk, slot, user=7):
     return Update.de_json(dict(update_id=next(_update_ids), **body), app.bot)
 
 
-def runtime_fixture(work, ctx, verify_peer):
-    """Real socket client + origin measurement. Unit fixture is NOT systemd manager proof."""
+def runtime_fixture(work):
+    """Authenticated scratch socket; no manager or exchange traffic."""
     import socketserver
     import threading
 
-    src = ctx.source
-    p = src / "plugins/trade/trade_runtime_identity.py"
-    spec = importlib.util.spec_from_file_location("fixture_identity", p)
-    ident = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ident)
-    manifest = ident.make_manifest(ROOT, ctx.revision, src)
-    manifest["light_runtime"] = {
-        "gateway_executable_sha256": hashlib.sha256(Path("/proc/self/exe").read_bytes()).hexdigest()
-    }
-    for target in (ident.MANIFEST.parent, ident.RUNTIME, ident.STATE):
-        private = work / target.parent.name
-        private.mkdir(mode=0o700)
-        subprocess.run(["mount", "--bind", str(private), str(target)], check=True)
-        assert target.samefile(private)
-    ident.MANIFEST.write_text(json.dumps(manifest))
-    ident.MANIFEST.with_name("frontends.json").write_text('{"roles":["telegram"]}')
-    (ident.RUNTIME / "epoch").write_text("test")
-    (ident.RUNTIME / "token").write_text("b" * 64)
+    runtime = work / "run"
+    runtime.mkdir(mode=0o700)
+    (runtime / "token").write_text("b" * 64)
     calls = []
 
     class Requests(socketserver.StreamRequestHandler):
@@ -88,13 +72,6 @@ def runtime_fixture(work, ctx, verify_peer):
                     "3i", self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
                 )
                 assert pid == os.getpid()
-                verify_peer(ctx.release, ctx.hermes_home, ctx.hermes_root, pid)
-                for surface in ("telegram-perp", "telegram-spot"):
-                    report = json.loads((ident.RUNTIME / f"{surface}.{pid}.origins.json").read_bytes())
-                    assert report["binding"] == ident.expected_binding(
-                        manifest, surface, report["tradecore"]
-                    )
-                    assert report["epoch"] == "test" and report["generation"] == ident.generation(pid)
                 reply = dict(ok=self.server.accept_origin, frontend_origin=self.server.accept_origin)
             elif method == "call" and req["name"] == "list_exchanges":
                 reply = dict(ok=True, result=["fixture"])
@@ -102,7 +79,7 @@ def runtime_fixture(work, ctx, verify_peer):
                 raise AssertionError("out-of-scope fixture operation: " + method)
             self.wfile.write(json.dumps(reply).encode() + b"\n")
 
-    server = socketserver.UnixStreamServer(str(ident.RUNTIME / "trade.sock"), Requests)
+    server = socketserver.UnixStreamServer(str(runtime / "trade.sock"), Requests)
     server.accept_origin = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -138,10 +115,7 @@ async def exercise(work):
     release.mkdir()
     # Install the selected source and dependency paths under a disposable release.
     source = release / "source"
-    source.mkdir()
-    payload = subprocess.check_output(["git", "-C", ROOT, "archive", "HEAD", "plugins"])
-    with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
-        tar.extractall(source, filter="data")
+    shutil.copytree(ROOT / "plugins", source / "plugins", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(
         ROOT / "installer/light_plugin",
         source / "installer/light_plugin",
@@ -183,7 +157,10 @@ async def exercise(work):
     # methods, PTB groups, authorize(), stock retry and network-free transport are unchanged.
     bridge = sys.modules[factory.__module__ + ".bridge"]
     boot = bridge._BOOT
-    insert = """from _light_product import composition
+    insert = """from plugins.trade import trade_runtime_identity as identity
+    identity.RUNTIME=Path(cfg['home']).parent/'run'
+    identity.MANIFEST=identity.RUNTIME/'unused-build.json'
+    from _light_product import composition
     real=composition.compose
     def seeded(cfg):
         modules,attest,active=real(cfg)
@@ -201,7 +178,7 @@ async def exercise(work):
     calls = []
     server = None
     if PRODUCT == "unitrade":
-        calls, server = runtime_fixture(work, ctx, g.verify_peer)
+        calls, server = runtime_fixture(work)
     os.environ["HERMES_TELEGRAM_DISABLE_FALLBACK_IPS"] = "1"
     adapter.set_authorization_check(lambda uid, *args, **kw: uid == "7")
     adapter._handle_text_message = AsyncMock()
@@ -312,7 +289,8 @@ async def exercise(work):
             k: v for k, v in sys.modules.items() if k.startswith(("plugins.trade", "tradecore"))
         } == before
         if server:
-            assert calls.count(("frontend_origin", "spot")) == 2 and {"spot", "perp"} <= {
+            assert all(calls.count(("frontend_origin", desk)) == 2 for desk in ("perp", "spot"))
+            assert {"spot", "perp"} <= {
                 d for m, d in calls if m == "call"
             }
             server.accept_origin = False
@@ -325,9 +303,6 @@ async def exercise(work):
             else:
                 raise AssertionError("refused origin remained attached")
             assert not list((home / "cache").glob(PRODUCT + "-gateway*.json"))
-            assert not list(
-                Path("/run/kam-trade-backend").glob(f"telegram-*.{os.getpid()}.origins.json")
-            )
             rejected._initialized = True
             rejected.bot._bot_user = apps[-1].bot._bot_user
             n = len(calls)
@@ -349,31 +324,5 @@ async def exercise(work):
 
 
 if __name__ == "__main__":
-    if PRODUCT == "unitrade" and "--inside" not in sys.argv:
-        ns = [os.readlink("/proc/self/ns/" + s) for s in ("mnt", "net")]
-        raise SystemExit(
-            subprocess.call(
-                [
-                    "unshare",
-                    "-mn",
-                    "--propagation",
-                    "private",
-                    "--",
-                    sys.executable,
-                    "-IB",
-                    __file__,
-                    "--inside",
-                    *ns,
-                ]
-            )
-        )
-    if PRODUCT == "unitrade" and (
-        len(sys.argv) != 4
-        or any(
-            os.readlink("/proc/self/ns/" + s) in {prior, os.readlink("/proc/1/ns/" + s)}
-            for s, prior in zip(("mnt", "net"), sys.argv[2:])
-        )
-    ):
-        raise SystemExit("requires isolated namespaces")
     with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as t:
         asyncio.run(exercise(Path(t)))

@@ -47,7 +47,11 @@ class LightweightUnits(TestCase):
             self.assertTrue(all(type(x) is bytes for x in files.values()))
             if PRODUCT=='unitrade':
                 build=json.loads(files[Path('/etc/kam-trade-backend/build.json')]); self.assertEqual(build['revision'],rev)
-                self.assertEqual(set(build['light_runtime']['units']),{'webtrade','backend'})
+                self.assertEqual(build['light_runtime']['units'], {
+                    'backend': {'scope':'system', 'name':'kam-trade-backend.service'},
+                    'webtrade': {'scope':'system', 'name':'kam-socket-webtrade.service'},
+                })
+                self.assertEqual(set(build), {'root','revision','light_runtime'})
 
     def test_preflight_checks_selected_roles_without_turning_on_authority(self):
         from installer import light_services as svc
@@ -58,3 +62,23 @@ class LightweightUnits(TestCase):
             calls=[c.args[1:] for c in run.call_args_list]
             self.assertIn(('check-web','webtrade2'),calls)
             self.assertFalse(any('init-pristine' in c or 'backend' in c for c in calls))
+
+    def test_quiesce_uses_only_independent_durable_admin_check(self):
+        from installer.light_runtime import backend_action
+        from unittest.mock import patch
+        with patch('plugins.trade.trade_client.SocketTradeClient',side_effect=AssertionError('trading frontend unavailable')), \
+             patch('plugins.trade.backend_admin.admin_call',return_value={'mode':'read-only'}) as call:
+            backend_action('quiesce')
+            call.assert_called_once_with({'command':'quiesce'})
+
+    def test_verify_refuses_same_roles_from_an_old_running_release(self):
+        from installer import light_runtime
+        from unittest.mock import patch
+        health={'mode':'read-only','ready':True}
+        status={'mode':'read-only','live_writes':False,'journal_fault':False}
+        stale={'backend':dict(surface='backend',pid=4321,revision='old')}
+        with patch('plugins.trade.trade_client.SocketTradeClient.health',return_value=health), \
+             patch('plugins.trade.backend_admin.admin_call',side_effect=[status,stale]), \
+             patch('plugins.trade.trade_runtime_identity.required_surfaces',return_value={'backend'}), \
+             self.assertRaisesRegex(RuntimeError,'release'):
+            light_runtime.backend_action('verify-origins')

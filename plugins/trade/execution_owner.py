@@ -87,7 +87,7 @@ def file_lock(path, *, exclusive=True, nonblocking=True, fresh=False, must_exist
 
 
 def transition(path, *, exclusive=True):
-    return file_lock(path.with_name('transition.lock'), exclusive=exclusive)
+    return file_lock(path.with_name('transition.lock'), exclusive=exclusive, must_exist=True)
 
 
 def load_owner(path=None):
@@ -160,7 +160,7 @@ def initialize_legacy(state_dir=STATE_DIR):
     runtime = RUNTIME_DIR if path.parent == STATE_DIR else path.parent / 'runtime'
     if any(path.parent.iterdir()) or (runtime.exists() and any(runtime.iterdir())):
         raise RuntimeError('not pristine; use controlled transfer')
-    with file_lock(path.with_name('owner.lock'), fresh=True), transition(path):
+    with file_lock(path.with_name('owner.lock'), fresh=True), file_lock(path.with_name('transition.lock'), fresh=True):
         if any(entry.name not in {'owner.lock','transition.lock'} for entry in path.parent.iterdir()):
             raise RuntimeError('not pristine; use controlled transfer')
         os.close(open_private(path.with_name('operations.jsonl'), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
@@ -190,6 +190,9 @@ def desk_gate(request):
     with ExitStack() as stack:
         try:
             if not worker:
+                # Pin the same permanent inode before checking legacy authority.
+                # Backend startup must not publish a socket over a direct writer.
+                stack.enter_context(file_lock(path.with_name('owner.lock'),exclusive=False,must_exist=True))
                 stack.enter_context(transition(path, exclusive=False))
             record = load_owner(path)
             if record is None:

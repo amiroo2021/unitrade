@@ -7,7 +7,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 WEBS = ('webtrade','webtrade2')
 
-def web_endpoint(role):
+def web_configuration(role):
     if role not in WEBS: raise ValueError('unknown web frontend')
     env=Path(os.environ['HERMES_HOME'])/'.env'
     if not env.is_file() or any(os.environ.get(p+s) for p in ('WEB_', 'TRADE_WEB_', 'WEBTRADE2_')
@@ -26,13 +26,33 @@ def web_endpoint(role):
     if not cfg.password.strip() or not cfg.session_secret.strip(): raise ValueError('invalid web authentication')
     host=(values.get('WEBTRADE_HOST') or cfg.host) if role=='webtrade' else cfg.host
     if not host.strip() or not 1<=cfg.port<=65535: raise ValueError('invalid web listener')
+    return cfg,host
+
+def web_endpoint(role):
+    cfg,host=web_configuration(role)
     return host,cfg.port
 
+def web_app(role, cfg=None):
+    """Install the genuine HTTP routes with one authenticated backend client."""
+    from plugins.trade.trade_client import SocketTradeClient
+    from plugins.trade.trade_runtime_identity import RUNTIME
+    if role not in WEBS: raise ValueError('unknown web frontend')
+    if cfg is None: cfg,_=web_configuration(role)
+    desk=SocketTradeClient(RUNTIME/'trade.sock',RUNTIME/'token',desk='perp',require_ready=True)
+    module=importlib.import_module('plugins.trade.'+role+'.app')
+    service_type=module.WebTradeService if role=='webtrade' else module.WebTrade2Service
+    service=service_type(desk=desk,session_secret=cfg.session_secret)
+    app=module.create_app(config=cfg,service=service)
+    def attach():
+        desk.health()
+        desk.check_frontend_origin()
+    app.router.add_event_handler('startup',attach)
+    return app
+
 def serve_web(role):
-    host,port=web_endpoint(role)
+    cfg,host=web_configuration(role)
     import uvicorn
-    app=importlib.import_module('plugins.trade.'+role+'.app').app
-    uvicorn.run(app, host=host, port=port, reload=False, workers=1, lifespan='on')
+    uvicorn.run(web_app(role,cfg),host=host,port=cfg.port,reload=False,workers=1,lifespan='on')
 
 def verify_web(role):
     from http.client import HTTPConnection
@@ -78,31 +98,23 @@ def backend_action(action):
     if action in ('init-pristine','check-custody'):
         return custody(identity.STATE,identity.RUNTIME,fresh=action=='init-pristine')
     from plugins.trade import backend_admin as admin
-    if action=='check-backend-host':
-        import socket, subprocess
-        from installer import release_namespace
-        release_namespace.initial_namespaces()
-        with release_namespace.manager_peer(): pass
-        left,right=socket.socketpair()
-        with left,right:
-            # SO_PEERPIDFD is required even for an authenticated frontend read.
-            os.close(admin._peer_pidfd(left))
-        subprocess.run(['/usr/bin/python3','-ISB','-c',
-                        "import sys;sys.path.append('/usr/lib/python3/dist-packages');import dbus"],check=True,timeout=10)
-        return
+
     if action=='backend': return admin.serve(require_light=True)
+    if action=='quiesce': return admin.admin_call({'command':'quiesce'})
     from plugins.trade.trade_client import SocketTradeClient
     health=SocketTradeClient(identity.RUNTIME/'trade.sock',identity.RUNTIME/'token',require_ready=True).health()
     status=admin.admin_call({'command':'status'})
     check_mode(action,health,status)
-    if action=='quiesce':
-        from plugins.trade import execution_owner as authority
-        if status['active'] or status['unresolved'] or (authority.load_owner() or {}).get('owner')!='legacy':
-            raise RuntimeError('active, unresolved or acquired custody; refusing update')
+
     if action=='verify-origins':
         reports=admin.admin_call({'command':'origins'})
         if set(reports)!=identity.required_surfaces(identity.MANIFEST.with_name('frontends.json')):
-            raise RuntimeError('missing selected frontend evidence')
+            raise RuntimeError('selected frontend registration incomplete')
+        for surface,row in reports.items():
+            if (row.get('surface')!=surface or row.get('revision')!=ROOT.parent.name or
+                    type(row.get('pid')) is not int or row['pid']<=1):
+                raise RuntimeError('registration does not match the selected release: '+surface)
+        print('Registered: '+', '.join(f"{surface} (PID {reports[surface]['pid']})" for surface in sorted(reports)),flush=True)
 
 
 def main(args):
@@ -116,7 +128,7 @@ def main(args):
     if len(args)==2 and args[0]=='verify-web': return verify_web(args[1])
     if len(args)==1 and args[0] in WEBS: return serve_web(args[0])
 
-    if len(args)==1 and args[0] in ('init-pristine','check-custody','check-backend-host','backend','verify-backend','verify-origins','quiesce'):
+    if len(args)==1 and args[0] in ('init-pristine','check-custody','backend','verify-backend','verify-origins','quiesce'):
         return backend_action(args[0])
     raise ValueError('unknown service action')
 

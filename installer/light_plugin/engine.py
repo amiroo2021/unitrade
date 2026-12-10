@@ -38,7 +38,7 @@ async def serve(cfg, data, control):
     # both transport slots only forward to the gateway and never see a Telegram token.
     bot = Bot("1:local", request=HostRequest(), get_updates_request=HostRequest())
     screen = ScreenTransport(SimpleNamespace(bot=bot), None)
-    modules, attest, has_session = compose(cfg)
+    modules, attach, has_session = compose(cfg)
 
     async def dispatch(generation, desk, slot, body):
         epoch.set(generation)
@@ -74,9 +74,9 @@ async def serve(cfg, data, control):
     try:
         while await loop.sock_recv(control, 1) == b"A":
             try:
-                attest()
+                attach()
             except Exception as exc:
-                logging.getLogger(__name__).error("serving attestation refused: %s", type(exc).__name__)
+                logging.getLogger(__name__).error("backend attachment refused: %s", type(exc).__name__)
                 await loop.sock_sendall(control, b"N")
             else:
                 await loop.sock_sendall(control, b"Y")

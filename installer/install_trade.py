@@ -113,9 +113,10 @@ def writer_fence(ctx, names, manager):
                 continue
             row = manager.show(scope, name)
             need(
-                row["LoadState"] in ("not-found", "masked")
-                and row["ActiveState"] == "inactive"
-                and row["UnitFileState"] not in ("enabled", "enabled-runtime"),
+                row["LoadState"] in ("not-found", "masked", "loaded")
+                and row["ActiveState"] in ("inactive", "failed")
+                and row["UnitFileState"] in ("", "not-found", "disabled", "masked")
+                and row["MainPID"] == "0" and not row.get("ControlGroup"),
                 "conflicting writer unit: " + scope + "/" + name,
             )
 
@@ -346,8 +347,7 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
         if not same:
             if ctx.release.exists():
                 need(
-                    {p.name for p in ctx.release.iterdir()} == {"product", "worker"}
-                    and all(not (ctx.release / p).is_symlink() for p in ("product", "worker")),
+                    {p.name for p in ctx.release.iterdir()} == {"product", "worker"},  # deps.verify checks any pair of links before use
                     "foreign or existing release directory",
                 )
             else:
@@ -368,8 +368,15 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
             need(old or not os.path.lexists(pkg), "foreign profile plugin directory: " + str(pkg))
             plugin.preflight(ctx)
         if new_release and not args.skip_deps:
+            # Updates and retries with existing dependencies must not silently
+            # become a fresh package installation if verification fails.
+            reuse = args.reuse_from or (prev.release if prev else None)
+            if reuse is None:
+                reuse = next((path for path in sorted(ctx.release.parent.iterdir())
+                             if path != ctx.release and re.fullmatch('[0-9a-f]{40}', path.name)
+                             and any(os.path.lexists(path/r) for r in ('product', 'worker'))), None)
             deps.prepare(ctx.release, ctx.gateway_python, wheel_cache=args.wheel_cache,
-                         reuse_from=args.reuse_from)
+                         reuse_from=reuse)
             retain_pair = all(not (ctx.release/r).is_symlink() for r in ("product", "worker"))
         else:
             # A pending release or an intact preprovisioned target is not ours to replace.
@@ -452,10 +459,13 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
             confirm(*gwkey)
         tx = Cutover(base)
         attempted = set()
+        started = set()
         reload_attempted = False
 
         def act(key, verb):
             attempted.add(key)
+            if verb == "start":
+                started.add(key)  # a failed start command can still leave a process
             manager.act(key[0], verb, key[1])
 
         try:
@@ -518,7 +528,7 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
                     if key not in attempted:
                         continue
                     now = manager.show(*key)
-                    if now["ActiveState"] == "active":
+                    if now["ActiveState"] == "active" and key in started:
                         if key == ("system", BACKEND):
                             # Never stop an acquired/live writer to make rollback succeed.
                             with units.maintenance(ctx):
@@ -550,7 +560,9 @@ def execute(args, repo, fs, manager, gw, adapters=workers, confirm=None):
             except BaseException as exc:
                 keep_stage = True
                 raise RuntimeError(
-                    f"restoration incomplete; private originals retained at {tx.backup}: {exc}"
+                    f"Rollback held; do not restart writers or clear custody. Prior revision: "
+                    f"{old.get('revision', 'no prior product')}; private originals: {tx.backup}. "
+                    f"Inspect journalctl -u {BACKEND} --no-pager and establish backend state first: {exc}"
                 ) from exc
             tx.close()
             raise

@@ -20,7 +20,7 @@ def register(ctx):
     receipt = home / "cache" / (cfg["product"] + "-gateway.json")
     if get_hermes_home().resolve() != home.resolve():
         raise RuntimeError("wrong Hermes profile")
-    mode, cls, digest = compat.detect(Path(cfg["host"]), type(ctx))
+    mode, cls = compat.detect(Path(cfg["host"]), type(ctx))
     supplement = mode == "native" and compat.native_retry(cls)
     if mode == "anchored":
         cls = compat.serving_class(cfg["host"])
@@ -35,39 +35,20 @@ def register(ctx):
             raise RuntimeError("unexpected serving adapter")
         if mounted is app:
             return
-        mounts = receipt.with_suffix(".mounted.json")
         mounted = None
         receipt.unlink(missing_ok=True)
-        mounts.unlink(missing_ok=True)
         guards(app, adapter, lambda: engine if mounted is app else None)
         if not callable(getattr(adapter, "_authorization_check", None)):
             raise RuntimeError("gateway authorization not configured")
-        mounting = mounts
-        row = dict(
-            binding=cfg,
-            adapter_sha256=digest,
-            pid=os.getpid(),
-            generation=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19],
-            boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            routes=["trade", "tradespot", "callback", "active-text"],
-        )
+        if engine is None:
+            engine = Bridge(cfg, directory)
+        engine.mount(app)
+        # A failed replacement mount must not look like the previous healthy PTB app.
         receipt.parent.mkdir(parents=True, exist_ok=True)
-
-        def record(target):
-            with tempfile.NamedTemporaryFile(dir=receipt.parent, delete=False, mode="w") as f:
-                json.dump(row, f)
-            os.replace(f.name, target)
-
-        record(mounting)
-        try:
-            if engine is None:
-                engine = Bridge(cfg, directory)
-            engine.mount(app)
-            record(receipt)
-            mounted = app
-        except BaseException:
-            mounting.unlink(missing_ok=True)
-            raise
+        with tempfile.NamedTemporaryFile(dir=receipt.parent, delete=False, mode="w") as f:
+            json.dump(compat.mount_record(os.getpid(), cfg["revision"]), f)
+        os.replace(f.name, receipt)
+        mounted = app
 
     def bind(app, adapter):
         nonlocal owner
@@ -100,7 +81,7 @@ def register(ctx):
             owner = adapter
         attach(app, adapter)
 
-    identity = (tuple(sorted(cfg.items())), digest)
+    identity = tuple(sorted(cfg.items()))
     if mode == "native":
         from hermes_cli.plugins import get_plugin_manager
 
@@ -126,7 +107,6 @@ def register(ctx):
             if adapter is owner and mounted is not None:
                 mounted = None
                 receipt.unlink(missing_ok=True)
-                receipt.with_suffix(".mounted.json").unlink(missing_ok=True)
 
         compat.install(cls, bind, detached, identity)
 

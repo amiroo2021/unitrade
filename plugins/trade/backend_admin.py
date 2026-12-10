@@ -18,6 +18,9 @@ from . import trade_runtime_identity as identity
 
 from installer.ut_system import MIGRATED, UNITS
 PROPS = ('LoadState','ActiveState','SubState','MainPID','ControlGroup')
+TRADING_UNITS = {unit for _,unit in (*UNITS.values(),*MIGRATED.values())} | {
+    'kam-trade-backend.service','trade-web.service','kam-socket-telegram.service',
+    *('kam-classic-'+role+'.service' for role in UNITS)}
 
 
 def unit_state(role, units=UNITS):
@@ -169,6 +172,27 @@ def _peer_cgroup(pid):
     return Path(f'/proc/{pid}/cgroup').read_text()
 
 
+def service_groups(pid):
+    """Components of the peer's systemd cgroup(s), including ancestor units."""
+    parts=set()
+    for row in _peer_cgroup(pid).splitlines():
+        hierarchy, controllers, group=row.split(':',2)
+        if (hierarchy,controllers)!=('0','') and 'name=systemd' not in controllers.split(','): continue
+        path=Path(group)
+        if not path.is_absolute() or '..' in path.parts: raise RuntimeError('unobservable operator/service cgroup')
+        parts.update(path.parts[1:])
+    if not parts: raise RuntimeError('unobservable operator/service cgroup')
+    return parts
+
+
+def operator_identity(conn):
+    pid,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+    if uid!=0 or pid<=1: raise PermissionError('independent root operator required')
+    generation=identity.generation(pid)
+    if service_groups(pid) & TRADING_UNITS: raise PermissionError('trading service is not an operator')
+    return pid,generation
+
+
 def _peer_pidfd(conn):
     # SO_PEERPIDFD is Linux UAPI; Python 3.11 does not expose the constant.
     try: return conn.getsockopt(socket.SOL_SOCKET, getattr(socket, 'SO_PEERPIDFD', 77))
@@ -209,18 +233,22 @@ def verify_write_peer(conn, desk, *, manifest, manifest_path, runtime, surfaces,
         os.close(fd)
 
 
-def control(backend, message, verify):
+def control(backend, message, verify, *, light=False):
     action=message.get('command')
+    if light and action in ('acquire','reclaim','enable-live') and message.get('confirm_writers_fenced') is not True:
+        raise ValueError('independently fence unmanaged and remote writers and their boot paths; --confirm-writers-fenced required')
     if action=='status': return backend.admin_status()
+    if action=='quiesce' and light: return backend.check_quiescent()
     if action=='acquire': backend.acquire_execution()
     elif action=='reclaim': backend.reclaim_stale_owner()
     elif action=='origins': return verify()
     elif action=='enable-live':
-        # Do not advertise live admission on kernels lacking the required peer handle.
-        left, right = socket.socketpair()
-        with left, right:
-            os.close(_peer_pidfd(right))
-        verify(); backend.enable_live_writes()
+        if not light:
+            left, right = socket.socketpair()
+            with left, right:
+                os.close(_peer_pidfd(right))
+            verify()
+        backend.enable_live_writes()
     elif action=='drain': backend.drain()
     elif action=='reconcile': return backend.reconcile(message['operation_id'],message.get('outcome'),message.get('evidence'))
     elif action=='transfer':
@@ -310,7 +338,8 @@ def serve(backend=None, runtime=identity.RUNTIME, manifest_path=identity.MANIFES
     admin=runtime/'admin.sock'
     try:
         identity.private_json(runtime/'epoch',epoch_id)
-        identity.record('backend',manifest_path,runtime,epoch=boot_epoch)
+        light='light_runtime' in manifest
+        if not light: identity.record('backend',manifest_path,runtime,epoch=boot_epoch)
         admin.unlink(missing_ok=True)
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
             server.bind(str(admin)); admin.chmod(0o600); server.listen(4); server.settimeout(0.2)
@@ -320,14 +349,10 @@ def serve(backend=None, runtime=identity.RUNTIME, manifest_path=identity.MANIFES
                 with conn:
                     conn.settimeout(2)
                     try:
-                        peer,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
-                        if uid!=0: raise PermissionError('operator UID required')
-                        # Same-UID service scripts must not acquire authority through the admin plane.
-                        groups=Path(f'/proc/{peer}/cgroup').read_text().splitlines()
-                        units={unit for _,unit in (*UNITS.values(),*MIGRATED.values())}
-                        if not groups or any(units.intersection(row.split(':',2)[-1].split('/')) for row in groups):
-                            raise PermissionError('frontend service is not an operator')
-                        msg=json.loads(_line(conn,8192)); data=control(backend,msg,readiness_check)
+                        operator=operator_identity(conn)
+                        msg=json.loads(_line(conn,8192))
+                        if operator_identity(conn)!=operator: raise PermissionError('operator generation changed')
+                        data=control(backend,msg,readiness_check,light=light)
                         response={'ok':True,'result':data}
                     except Exception as exc: response={'ok':False,'error':str(exc)}
                     try: conn.sendall(json.dumps(response).encode()+b'\n')
@@ -367,8 +392,11 @@ def restore_legacy(expected_generation, *, restore=False, state=identity.STATE, 
     from . import execution_owner as authority
     from .trade_backend import release_ownership
     owner=state/'owner.json'
-    with authority.file_lock(state/'owner.lock'), authority.transition(owner):
-        if probe is None:
+    light=state==identity.STATE and light_manifest_installed()
+    if light and restore: raise RuntimeError('public installer does not restore private legacy services')
+    with authority.file_lock(state/'owner.lock',must_exist=True), authority.file_lock(state/'transition.lock',must_exist=True):
+        if light: pass  # Public verify-legacy only reads the offline owner and journal receipt.
+        elif probe is None:
             verify_stopped()
             verify_stopped(lambda role:unit_state(role,MIGRATED), units=MIGRATED, require_mask=False)
         else: probe()
@@ -382,12 +410,19 @@ def restore_legacy(expected_generation, *, restore=False, state=identity.STATE, 
                     cmd=['/usr/bin/systemctl']+(['--user'] if scope=='user' else [])+[action, unit]
                     (run or subprocess.run)(cmd, check=True, timeout=90, stdin=subprocess.DEVNULL,
                                              env={'PATH':'/usr/bin:/bin','XDG_RUNTIME_DIR':'/run/user/0'})
-        return {'mode':'legacy','generation':record['generation'],'restored':restore}
+        return {'mode':'legacy','generation':record['generation'],'restored':restore,
+                **({'verified':'local owner and journal only'} if light else {})}
+
+
+def light_manifest_installed():
+    return os.path.lexists(identity.MANIFEST) and 'light_runtime' in identity.origin_json(identity.MANIFEST.read_bytes())
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__); sub=parser.add_subparsers(dest='command',required=True)
-    for name in ('serve','init-legacy','acquire','reclaim','enable-live','drain','status','origins','transfer'): sub.add_parser(name)
+    for name in ('serve','init-legacy','drain','status','quiesce','origins','transfer'): sub.add_parser(name)
+    for name in ('acquire','reclaim','enable-live'):
+        sub.add_parser(name).add_argument('--confirm-writers-fenced',action='store_true',help='independently checked competing writers and their boot paths')
     for name in ('verify-legacy','restore-legacy'): sub.add_parser(name).add_argument('generation')
     manifest=sub.add_parser('manifest'); manifest.add_argument('--repo',type=Path,required=True); manifest.add_argument('--revision',required=True);manifest.add_argument('--release-root',type=Path,required=True);manifest.add_argument('--out',type=Path,required=True)
     rec=sub.add_parser('reconcile'); rec.add_argument('operation_id'); rec.add_argument('--outcome',choices=['accepted','rejected']);rec.add_argument('--evidence',help='non-secret case or venue receipt reference; never supply credentials')
@@ -398,6 +433,7 @@ def main():
             print(json.dumps(restore_legacy(args.generation,restore=args.command=='restore-legacy')))
         elif args.command=='init-legacy':
             from .execution_owner import initialize_legacy
+            if light_manifest_installed(): raise RuntimeError('public custody is initialized only by the public installer')
             verify_stopped(); initialize_legacy()
         elif args.command=='serve': serve()
         else:

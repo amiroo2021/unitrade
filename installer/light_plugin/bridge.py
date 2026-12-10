@@ -1,6 +1,6 @@
 """Run the genuine product imports in a separate interpreter, not another process.
 
-The wheel uses absolute plugins.trade imports and its verifier measures those names.
+The wheel uses absolute plugins.trade imports which must not collide with host plugins.
 No product path, finder, SDK, credential, or sys.modules alias enters Hermes.
 """
 
@@ -46,7 +46,7 @@ class Bridge:
         self.app = None
         self.control.sendall(b"A")
         if self.control.recv(1) != b"Y":
-            raise RuntimeError("product startup or serving attestation failed")
+            raise RuntimeError("product startup or backend attachment failed")
         self.app = app
 
     async def _bot_call(self, epoch, method, data):
