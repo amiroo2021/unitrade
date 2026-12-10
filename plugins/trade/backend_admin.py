@@ -16,9 +16,7 @@ import uuid
 
 from . import trade_runtime_identity as identity
 
-# The prior gateway is a user unit; the web processes are system units.
-UNITS = {'telegram':('user','hermes-gateway.service'), 'webtrade':('system','webtrade.service'), 'webtrade2':('system','webtrade2.service')}
-MIGRATED = {role:(scope,'kam-socket-'+unit) for role,(scope,unit) in UNITS.items()}
+from installer.ut_system import MIGRATED, UNITS
 PROPS = ('LoadState','ActiveState','SubState','MainPID','ControlGroup')
 
 
@@ -96,11 +94,14 @@ def verify_stopped(probe=unit_state, cgroups=CGROUP_ROOT, mountinfo=MOUNTINFO, *
 
 
 def verify_migrated(manifest, runtime, probe=lambda role:unit_state(role,MIGRATED), *,
-                    surfaces=frozenset(identity.SURFACES), epoch=None):
+                    surfaces=frozenset(identity.SURFACES), epoch=None, existing_gateway=None):
     if 'backend' not in surfaces or not surfaces <= identity.SURFACES.keys():
         raise ValueError('invalid required origin surfaces')
     def main_pid(role):
         if role == 'backend': return os.getpid()
+        # Authenticated observation held by the existing-mode verifier, which
+        # also re-reads the complete manager invocation after these reports.
+        if role == 'telegram' and existing_gateway is not None: return existing_gateway.pid
         unit = probe(role)
         if unit['LoadState'] != 'loaded' or unit['ActiveState'] != 'active': raise ValueError()
         return int(unit['MainPID'])
@@ -234,12 +235,17 @@ def control(backend, message, verify):
 
 
 def serve(backend=None, runtime=identity.RUNTIME, manifest_path=identity.MANIFEST, stop=None, verify=None):
+    if backend is None and (runtime!=identity.RUNTIME or manifest_path!=identity.MANIFEST or verify is not None):
+        raise ValueError('production backend cannot override its runtime or policy paths')
+    if backend is not None and (Path(runtime).resolve()==identity.RUNTIME or
+            any(path is not None and Path(path).resolve()==fixed for path,fixed in (
+                (getattr(backend,'root',None),identity.STATE),(getattr(backend,'runtime_dir',None),identity.RUNTIME)))):
+        raise ValueError('injected backend may not use authoritative state or runtime')
     from .trade_backend import TradeBackend
     from .tradedesk import get_tradedesk
     from .spotdesk import get_spotdesk
     from . import execution_owner  # needed as an actually loaded ownership gate
-    if backend is None:
-        backend=TradeBackend(get_tradedesk(),identity.STATE,get_spotdesk(),runtime_dir=runtime,fence_check=verify_stopped)
+
     if stop is None:
         stop=threading.Event()
         for sig in (signal.SIGTERM,signal.SIGINT): signal.signal(sig,lambda *_:stop.set())
@@ -271,7 +277,25 @@ def serve(backend=None, runtime=identity.RUNTIME, manifest_path=identity.MANIFES
     from functools import partial
     admission = partial(verify_write_peer, manifest=manifest, manifest_path=manifest_path,
                         runtime=runtime, surfaces=boot_surfaces, epoch=boot_epoch, remember=remember)
-    backend.start(write_admission=admission)  # lock state before replacing runtime artifacts
+    fence_check = verify_stopped
+    if os.path.lexists(manifest_path.with_name('existing-hermes.json')) != ('existing_hermes' in manifest):
+        raise RuntimeError('incomplete existing gateway selection')
+    if 'existing_hermes' in manifest:
+        from installer import existing_hermes_admission as host, release_namespace
+        if (not release_namespace.captured() or runtime != identity.RUNTIME or manifest_path != identity.MANIFEST
+                or boot_surfaces != host.SURFACES or verify is not None or backend is not None):
+            raise RuntimeError('existing gateway requires sealed backend and Telegram-only origin policy')
+        release_namespace.verify()
+        guard = host.Admission(manifest['existing_hermes'], manifest, manifest_path, runtime, boot_epoch)
+        # Boot is not acquisition or frontend readiness. Before the selected
+        # gateway restarts there is no registered data peer; only authenticated
+        # health and the independent admin socket should be reachable.
+        guard._configuration()
+        admission, readiness_check, fence_check = guard.admit, guard.ready, guard.fenced
+    if backend is None:
+        backend=TradeBackend(get_tradedesk(),identity.STATE,get_spotdesk(),runtime_dir=runtime,fence_check=fence_check)
+    # Lock state before replacing runtime artifacts. Keep managed-mode callers' API unchanged.
+    backend.start(write_admission=admission, **({'restrict_data_peers':True} if 'existing_hermes' in manifest else {}))
     admin=runtime/'admin.sock'
     try:
         identity.private_json(runtime/'epoch',epoch_id)

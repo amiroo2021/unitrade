@@ -15,7 +15,7 @@ from release_payload import BASE,PRODUCT,attest,need,run,write
 def boot(role):
     dest=ROOT.parent;rec=json.loads((BASE/'active.json').read_text());need(not (BASE/'pending.json').exists() and rec['rev']==dest.name and role in rec['units'] and Path(sys.prefix)==dest/'product','uncommitted, stale or unselected service');attest(dest)
     from release_custody import CFG
-    for name in ('build.json','frontends.json','telegram_adapter.py'):
+    for name in ('build.json','frontends.json','telegram_adapter.py','existing-hermes.json'):
         if name in rec['config']:need((CFG/name).read_text()==rec['config'][name],'boot configuration drift')
     need(not os.getenv('PYTHONPATH') and not os.getenv('PYTHONHOME') and sys.flags.isolated,'ambient import path');os.environ['TRADECORE_APEX_SDK_PYTHON']=str(dest/'worker/bin/python')
     if PRODUCT=='classic' or role=='backend':run(sys.executable,'-IB',ROOT/'installer/release_ready.py')

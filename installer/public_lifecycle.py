@@ -178,12 +178,26 @@ def rollback_binding(rec, g):
     return binding
 
 
-def precheck(action, rec, variant):
+def precheck(action, rec, variant, *, selection=None):
     need(not m.load(m.PENDING), 'unfinished lifecycle transaction: review and recover before continuing')
-    m.check(rec, variant)
+    need(not os.path.lexists(m.BASE/'first-install.json'), 'unfinished first-install transaction; independent recovery required')
+    if rec is None and action=='install' and selection is None:
+        # Diagnose an existing system gateway even when root has no user bus.
+        # This is only an early refusal; it cannot satisfy either manager's fence.
+        from release_lifecycle import gateway_conflict
+        row=m.probe(('system','hermes-gateway.service'))
+        if row['LoadState'] not in ('masked','not-found'): raise gateway_conflict('system')
+    m.check(rec, variant, existing_first=selection is not None)
     if rec is None:
-        need(action == 'install' and not os.path.lexists(m.HISTORY) and not os.path.lexists(m.EPOCH), 'missing managed deployment or nonpristine history')
-        variant.inspect_fresh(m.probe)
+        need(action == 'install' and not any(os.path.lexists(p) for p in (m.HISTORY,m.EPOCH,m.BASE/'rollback.json')), 'missing managed deployment or nonpristine history')
+        if selection is None:
+            variant.inspect_fresh(m.probe)
+        else:
+            from host_capabilities import enrollment
+            need(enrollment(PRODUCT) == selection, 'existing gateway changed before setup')
+            for path in (m.STATE, Path('/run/kam-trade-backend')):
+                need(not os.path.lexists(path) or trusted(path).is_dir() and not any(path.iterdir()),
+                     'nonpristine backend state or runtime; do not reinitialize')
         need(not os.path.lexists(m.CFG) or trusted(m.CFG).is_dir() and not any(m.CFG.iterdir()), 'existing configuration; never initialize over a deployment')
         if os.path.lexists(m.DATA):
             trusted(m.DATA); need(m.DATA.is_dir() and stat.S_IMODE(m.DATA.stat().st_mode)==0o700,'unsafe existing profiles')
@@ -195,6 +209,9 @@ def precheck(action, rec, variant):
         if os.path.lexists(KEY): ensure_key(False)
     else:
         need(rec.get('channel') == 'public', 'incompatible/nonpublic installation; no automatic migration')
+        if 'existing_hermes' in rec:
+            need(action in ('install','verify'), 'existing gateway update/rollback requires a separately reviewed handoff')
+            m.check(rec,variant,live=True); m.existing_ready(); return rec
         states=[]
         for role in rec['units']:
             d=m.probe(variant.UNITS[role]); running=d['ActiveState']=='active' and int(d['MainPID'])>0 and d['UnitFileState']=='enabled'
@@ -211,18 +228,28 @@ def precheck(action, rec, variant):
 
 def apply_setup(a, rec, variant):
     # Called under the normal deployment lock in the selected sealed interpreter.
-    reject_observer(); precheck(a.action, rec, variant)
+    reject_observer(); precheck(a.action, rec, variant, selection=getattr(a,'selection',None))
     if rec:
         need(a.action in ('update','rollback'), 'deployment appeared during installation')
         roles = m.load(m.HISTORY)['roles'] if a.action == 'rollback' else rec['roles']
         need(a.frontends is None or m.selected(a.frontends)==roles, 'frontend selection changed')
         if a.action == 'rollback':
             b = rollback_binding(rec, generation()); a.expected_generation=b['generation']; a.expected_deployment=b['next_deployment']
-        setup(roles,create=False)
+        # Surface selection is not unit/profile ownership. The existing poller
+        # keeps its own profile and credentials; never inspect or provision them.
+        if 'existing_hermes' in rec:
+            need(PRODUCT == 'unitrade' and roles == ['telegram'] and set(rec['units']) == {'backend'},
+                 'invalid existing gateway managed unit selection')
+            if a.action == 'rollback':
+                need(m.load(m.HISTORY).get('existing_hermes') == rec['existing_hermes'],
+                     'existing gateway rollback binding changed; no automatic handoff')
+            setup([], create=False)
+        else:
+            setup(roles,create=False)
         need(rec['custody_abi']==m.custody_abi_source(m.ROOT),'incompatible release: custody remains untouched')
         m.collect({'owner':m.STATE,'profiles':m.DATA,'config':m.CFG})  # fail before stopping on unsupported backup inputs
     else:
-        need(a.action=='install', 'not installed'); setup(m.selected(a.frontends), create=True); ensure_key(True)
+        need(a.action=='install', 'not installed'); setup([] if getattr(a,'selection',None) else m.selected(a.frontends), create=True); ensure_key(True)
 
 
 def confirm():
@@ -237,24 +264,35 @@ def run_child(dest, action, *extra, interpreter=None):
 
 def dispatch(a):
     import public_inputs as inputs
+    from host_capabilities import preflight, enrollment, enrollment_id
+    fresh_build = a.action == 'install' and not (a.check or a.apply or a.rollback or os.path.lexists(m.ACTIVE))
+    rec = m.load(m.ACTIVE)
+    selection = enrollment(PRODUCT) if PRODUCT == 'unitrade' and a.action == 'install' and rec is None else None
+    if getattr(a,'gateway_inventory',None) is not None:
+        need(a.gateway_inventory == enrollment_id(selection), 'gateway inventory changed across bootstrap stages')
+    if selection:
+        need(a.frontends in (None,'telegram'), 'existing gateway requires only Telegram')
+    scope = (selection or (rec or {}).get('existing_hermes') or {}).get('scope')
+    preflight(PRODUCT, build=fresh_build, existing_scope=scope, telegram=a.frontends == 'all' or 'telegram' in (a.frontends or '').split(',') or bool(selection))
     os.umask(0o077)
-    need(os.geteuid()==0 and Path('/proc/1/comm').read_text().strip()=='systemd', 'dedicated systemd host and root required')
     reject_observer()
     sys.path.insert(0,str(m.ROOT)); variant = importlib.import_module('release_variant')
-    rec = m.load(m.ACTIVE); action = a.action
+    need(rec == m.load(m.ACTIVE), 'deployment changed during host inventory'); action = a.action
     if a.rollback:
         need(action == 'update', '--rollback is for update.sh'); action='rollback'
     if a.check or a.apply:
         dest=m.ROOT.parent; m.attest(dest)
         need(Path(sys.prefix)==dest/'product' and dest.parent==m.BASE/'releases', 'sealed product interpreter required')
+        if selection and a.apply:
+            need(a.gateway_inventory == enrollment_id(selection), 'approved initial gateway observation required')
         if a.check:
             need(rec and rec['rev']==dest.name, 'preflight requires active sealed revision'); precheck(action, rec, variant)
-            if action=='verify': m.check(rec,variant,live=True); variant.validate(rec,m.probe)
+            if action=='verify' and 'existing_hermes' not in rec: m.check(rec,variant,live=True); variant.validate(rec,m.probe)
             return
         need(a.external_fence and sys.stdin.isatty() and sys.stderr.isatty(), 'operator external fence acknowledgement required')
         if action!='rollback': need(inputs.select_revision(PRODUCT, m.ROOT)==dest.name, 'release approval changed')
         else: need(rec and (m.load(m.HISTORY) or {}).get('rev')==dest.name, 'rollback target changed')
-        ns=SimpleNamespace(from_deployment=a.from_deployment,action=action, revision=dest.name, wheelhouse=dest, cache=None, confirm_writers_fenced=True, frontends=a.frontends, initialize_pristine=action=='install' and not rec, key_file=KEY, archive=ARCHIVES/(secrets.token_hex(16)+'.aesgcm'), expected_generation=None, expected_deployment=None)
+        ns=SimpleNamespace(selection=selection,from_deployment=a.from_deployment,action=action, revision=dest.name, wheelhouse=dest, cache=None, confirm_writers_fenced=True, frontends=a.frontends, initialize_pristine=action=='install' and not rec, key_file=KEY, archive=ARCHIVES/(secrets.token_hex(16)+'.aesgcm'), expected_generation=None, expected_deployment=None)
         print(json.dumps(m.main(ns, public=True), sort_keys=True)); return
     need(not a.external_fence,'do not pass internal options')
     trusted(m.ROOT); need(not m.run('/usr/bin/git','-C',m.ROOT,'status','--porcelain','--ignored','--untracked-files=all'), 'dirty bootstrap checkout')
@@ -262,24 +300,35 @@ def dispatch(a):
     if rec:
         need(rec.get('channel')=='public','incompatible/nonpublic installation; no automatic migration')
         current=m.source(rec); m.attest(current); run_child(current, action, '--check')
-    else: precheck(action, rec, variant)
+    else: precheck(action, rec, variant, selection=selection)
     prior=m.load(m.EPOCH) if rec else 'pristine'
     if action=='rollback':
         dest=m.source(m.load(m.HISTORY)); m.attest(dest); confirm(); run_child(dest, action,'--apply','--external-fence','--from-deployment',prior);return
     rev = m.revision(inputs.select_revision(PRODUCT, m.ROOT))
+    head = m.run('/usr/bin/git','-C',m.ROOT,'rev-parse','HEAD')
+    if not rec and action == 'install':
+        need(rev == head, 'checkout is not the approved published release; first install will not switch revisions (a8 must be published first)')
     if action=='install' and rec: need(rec['rev']==rev, 'use update.sh for a new release')
     with tempfile.TemporaryDirectory(dir=trusted(Path('/opt')), prefix='release-inputs-') as work:
         work=Path(work)
         if m.run('/usr/bin/git','-C',m.ROOT,'rev-parse','HEAD')!=rev:
             checkout=work/'checkout'; inputs.materialize_checkout(PRODUCT,rev,checkout); m.bound(checkout,rev)
-            subprocess.run(['/usr/bin/python3','-IB',str(checkout/'installer/public_lifecycle.py'),action,*(['--frontends',a.frontends] if a.frontends else [])],env=m.ENV,cwd='/',check=True);return
+            subprocess.run([sys.executable,'-IB',str(checkout/'installer/public_lifecycle.py'),action,*(['--frontends',a.frontends] if a.frontends else [])],env=m.ENV,cwd='/',check=True);return
         m.bound(m.ROOT, rev)
         if rec: need(rec['custody_abi']==m.custody_abi_source(m.ROOT), 'incompatible custody ABI; no service changed')
         confirm()
-        roles=m.selected(','.join(rec['roles']) or 'none') if rec else role_list(a.frontends or input('Frontends (telegram,webtrade,webtrade2; all or comma-separated): ').strip())
+        if selection:
+            print('Selected', selection['scope'], selection['unit'], 'PID', selection['pid'], 'profile', selection['home'], file=sys.stderr)
+            print('Unit SHA256:', selection['fragment_sha256'], '\nExecutable SHA256:', selection['executable_sha256'], file=sys.stderr)
+            need(input('Compare these with the intended gateway. Type APPROVE GATEWAY: ') == 'APPROVE GATEWAY',
+                 'existing gateway launch artifacts not approved')
+            roles=['telegram']
+        else:
+            roles=m.selected(','.join(rec['roles']) or 'none') if rec else role_list(a.frontends or input('Frontends (telegram,webtrade,webtrade2; all or comma-separated): ').strip())
         if rec and a.frontends: need(role_list(a.frontends)==roles, 'update preserves existing frontend selection')
         if rec and rec['rev']==rev:
             m.check(rec,variant,live=True); run_child(current,'verify','--check'); print('Already at verified approved revision '+rev);return
+        preflight(PRODUCT, runtime=False, build=not fresh_build, existing_scope=scope, telegram='telegram' in roles)
         cache=work/'cache'; house=work/'house'; inputs.acquire(PRODUCT,m.ROOT,cache)
         from release_provision import manifest,prepare
         spec=manifest(); prepare(spec,{r:cache/r for r in spec},house)
@@ -288,21 +337,20 @@ def dispatch(a):
         try:
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB); reject_observer();need(m.load(m.ACTIVE)==rec and not m.load(m.PENDING),'deployment changed during acquisition'); dest=m.stage(rev,house)
         finally: os.close(fd)
-    run_child(dest,action,'--apply','--external-fence','--from-deployment',prior,'--frontends',','.join(roles) or 'none')
+    run_child(dest,action,'--apply','--external-fence','--from-deployment',prior,'--frontends',','.join(roles) or 'none',*(['--gateway-inventory',enrollment_id(selection)] if not rec else []))
 
 
 def main():
     p=argparse.ArgumentParser(allow_abbrev=False);p.add_argument('action',choices=('install','update','rollback','verify'));p.add_argument('--frontends',help='all or comma-separated telegram,webtrade,webtrade2');p.add_argument('--rollback',action='store_true',help='select the last authenticated compatible release, without restoring old state')
     for name in ('check','apply','external-fence'):p.add_argument('--'+name,action='store_true',help=argparse.SUPPRESS)
+    p.add_argument('--gateway-inventory',help=argparse.SUPPRESS)
     p.add_argument('--from-deployment',help=argparse.SUPPRESS)
     args=p.parse_args()
     try: dispatch(args)
     except Exception as exc:
         # Do not echo credential-bearing input, SDK errors or traceback locals.
-        import traceback
-        frames=traceback.extract_tb(exc.__traceback__)
-        safe=isinstance(exc,m.LifecycleRefusal) or (frames and frames[-1].name in ('need','require'))
-        message=str(exc) if safe else type(exc).__name__
+        from release_lifecycle import public_reason
+        message=public_reason(exc)
         sys.exit('refused: '+message+'; do not clear custody or retry operations. Inspect ./release status; after a failed update, ./update.sh --rollback requires a valid prior binding and quiescent writers.')
 
 if __name__=='__main__':main()

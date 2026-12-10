@@ -44,7 +44,11 @@ def ctl(unit,*words):
 
 def probe(unit):
     keys='LoadState ActiveState SubState UnitFileState MainPID DropInPaths FragmentPath NeedDaemonReload ControlGroup Result InvocationID'.split();scope,name=unit
-    p=subprocess.run(['/usr/bin/systemctl',*(['--user'] if scope=='user' else []),'show','--all',*['--property='+k for k in keys],name],env=ENV|{'XDG_RUNTIME_DIR':'/run/user/0'},capture_output=True,text=True,timeout=10);need(p.returncode in (0,4),'cannot inspect service manager');d=dict(x.split('=',1) for x in p.stdout.splitlines() if '=' in x);need(set(keys)<=set(d),'incomplete unit observation');return d
+    p=subprocess.run(['/usr/bin/systemctl',*(['--user'] if scope=='user' else []),'show','--all',*['--property='+k for k in keys],name],env=ENV|{'XDG_RUNTIME_DIR':'/run/user/0'},capture_output=True,text=True,timeout=10)
+    if p.returncode not in (0,4) or not set(keys)<={x.partition('=')[0] for x in p.stdout.splitlines() if '=' in x}:
+        manager='root user manager (systemctl --user, /run/user/0)' if scope=='user' else 'system manager (systemctl --system)'
+        raise LifecycleRefusal('cannot inspect '+manager+' for '+name+'; check manager availability and unit properties; writer inventory incomplete')
+    return dict(x.split('=',1) for x in p.stdout.splitlines() if '=' in x)
 
 
 def load(path):
@@ -86,11 +90,29 @@ def custody_abi_source(src):
     inputs=[src/'installer/tradecore-origin.json',*(src/'installer/release-lock'/n for n in ('product.lock','worker.lock','gateway.json','installation-collisions.json'))]
     inputs += [p for p in (src/'plugins/trade').rglob('*') if p.is_file() and 'tests' not in p.parts and '__pycache__' not in p.parts]
     inputs.append(src/'installer/release_namespace.py')
+    inputs.extend(src/'installer'/name for name in ('existing_hermes_admission.py','existing_hermes_inventory.py',
+                  'existing_hermes_peer.py','ut_system.py','release_payload.py','release_boot.py'))
+    plugin=src/'installer/existing_gateway_plugin/unitrade_gateway'
+    if plugin.exists():inputs.extend(plugin/n for n in ('__init__.py','runtime.py','attach.py','contract.py','plugin.yaml'))
+    need(all(p.is_file() for p in inputs),'incompatible custody ABI; reviewed migration required')
     for p in sorted(inputs):h.update(p.relative_to(src).as_posix().encode()+b'\0'+bytes.fromhex(hashfile(p)))
     return h.hexdigest()
 
 
-def render(dest,roles,variant,public=False):
+def render(dest,roles,variant,public=False,*,existing_binding=None):
+    if existing_binding is not None:
+        from installer.existing_hermes_admission import verify_existing_gateway
+        need(PRODUCT=='unitrade' and roles==['telegram'],
+             'existing gateway requires Telegram-only UniTrade selection')
+        verify_existing_gateway(existing_binding)  # BEFORE constructing any profile or managed unit.
+        preflight_profile('backend')
+        cfg=variant.configuration(dest,roles)
+        manifest=json.loads(cfg['build.json']);manifest['existing_hermes']=existing_binding
+        cfg['build.json']=json.dumps(manifest,sort_keys=True)+'\n'
+        cfg['existing-hermes.json']=json.dumps(existing_binding,sort_keys=True)+'\n'
+        return dict(schema=1,rev=dest.name,roles=roles,existing_hermes=existing_binding,
+                    units=unit_bodies(dest,['backend'],variant.UNITS,public=public),config=cfg,
+                    custody_abi=custody_abi(dest),**({'channel':'public'} if public else {}))
     chosen=['backend',*roles] if PRODUCT=='unitrade' else roles
     bodies={};cfg=variant.configuration(dest,roles);src=dest/'source';exe=dest/'product/bin/python';site=dest/'gateway';telegram_target=site/'plugins/platforms/telegram/adapter.py'
     if 'telegram' in roles:
@@ -136,7 +158,13 @@ def unit_bodies(dest,chosen,units,public=None):
 def files(rec,variant):
     if not rec:return {}
     need('observer' not in rec,'older observer deployment: no automatic migration')
-    need(set(rec['units'])<=variant.UNITS.keys() and set(rec['config'])<={'build.json','frontends.json','telegram_adapter.py','telegram-profile.yaml','telegram-manifest.json'},'invalid managed inventory')
+    if 'existing_hermes' in rec:
+        need(rec['roles']==['telegram'] and set(rec['units'])=={'backend'} and
+             set(rec['config'])=={'existing-hermes.json','build.json','frontends.json'} and
+             json.loads(rec['config']['existing-hermes.json'])==json.loads(rec['config']['build.json'])['existing_hermes']==rec['existing_hermes'] and
+             json.loads(rec['config']['frontends.json'])=={'roles':['telegram']},'invalid existing gateway inventory')
+    else:
+        need(set(rec['units'])<=variant.UNITS.keys() and set(rec['config'])<={'build.json','frontends.json','telegram_adapter.py','telegram-profile.yaml','telegram-manifest.json'},'invalid managed inventory')
     return {**{unitpath(variant.UNITS[r]):s for r,s in rec['units'].items()},**{({'telegram-profile.yaml':profile('telegram')/'config.yaml','telegram-manifest.json':profile('telegram')/'kam/install_state.json'}.get(n,CFG/n)):s for n,s in rec['config'].items()}}
 
 
@@ -145,11 +173,15 @@ def current(p):
     trusted(p);need(p.is_file() and p.stat().st_nlink==1,'unmanaged hardlink or special file');return p.read_text()
 
 
-def check(rec,variant,*,live=False):
+def check(rec,variant,*,live=False,existing_first=False):
     if rec:
         attest(source(rec));need(rec.get('schema')==1 and rec.get('custody_abi')==custody_abi(source(rec)),'release/custody ABI mismatch')
     for p,body in files(rec,variant).items():need(current(p)==body,'unit/configuration drift')
     for role,u in variant.UNITS.items():
+        if role!='backend' and (existing_first or rec and 'existing_hermes' in rec):
+            # Existing-mode inventory authenticates the available managers itself (including
+            # authoritative absence of root's user manager). We own no frontend units.
+            continue
         d=probe(u)
         if rec and role in rec['units']:
             need(d['LoadState']=='loaded' and d['FragmentPath']==str(unitpath(u)) and not d['DropInPaths'] and d['NeedDaemonReload']=='no','foreign effective unit');
@@ -166,7 +198,8 @@ def stop(rec,v):
 
 def start(rec,v):
     need(rec,'not installed');check(rec,v)
-    for r in (['backend'] if PRODUCT=='unitrade' else [])+rec['roles']:
+    roles=[] if 'existing_hermes' in rec else rec['roles']
+    for r in (['backend'] if PRODUCT=='unitrade' else [])+roles:
         ctl(v.UNITS[r],'enable','--now');
         if r=='backend':
             from installer.ut_system import Host
@@ -191,6 +224,135 @@ def start(rec,v):
             if time.monotonic()>=deadline:raise LifecycleRefusal('validation deadline: first='+first+'; last='+reason(exc)) from exc
             time.sleep(1);continue
         check(rec,v,live=True);v.validate(rec,probe);return
+
+
+def readonly_status(host):
+    row = host.admin('status')
+    need(row['mode'] == 'read-only' and row['live_writes'] is False and row['active'] == [] and
+         row['unresolved'] == [] and row['journal_fault'] is False, 'backend is not safely read-only')
+
+
+def existing_ready():
+    from installer.ut_system import Host
+    host = Host(); readonly_status(host)
+    reports = host.admin('origins')
+    need(set(reports) == {'backend','telegram-perp','telegram-spot'}, 'missing native backend or existing gateway origins')
+    readonly_status(host)
+    return reports
+
+
+def backend_generation(unit):
+    row = probe(unit)
+    need(row['ActiveState']=='active' and row['SubState']=='running' and int(row['MainPID'])>1 and
+         re.fullmatch('[0-9a-f]{32}',row['InvocationID']), 'backend failed or changed during installation')
+    return int(row['MainPID']), row['InvocationID']
+
+
+def await_existing(unit, identity, *, origins):
+    from installer.ut_system import Host
+    deadline = time.monotonic()+240
+    while True:
+        need(backend_generation(unit) == identity, 'backend generation changed during validation')
+        try:
+            if origins:
+                reports=existing_ready()
+                need(reports['backend']['pid']==identity[0], 'backend origin belongs to a different process')
+            else: readonly_status(Host())
+        except (FileNotFoundError,ConnectionRefusedError,RuntimeError) as exc:
+            if time.monotonic() >= deadline:
+                raise LifecycleRefusal('existing gateway readiness deadline: '+reason(exc)) from exc
+            time.sleep(.5); continue
+        need(backend_generation(unit) == identity, 'backend generation changed during validation'); return
+
+
+def restore_first_backend(unit, body):
+    path=unitpath(unit); row=probe(unit)
+    need(current(path)==body, 'generated backend unit drift; refusing foreign stop')
+    if row['LoadState']=='not-found':
+        need(row['ActiveState']=='inactive' and row['MainPID']=='0' and not row['DropInPaths'], 'unobserved backend state')
+    else:
+        from release_lifecycle import owned
+        need(owned(row,path), 'foreign effective backend unit; refusing stop')
+        ctl(unit,'stop')
+        if probe(unit)['UnitFileState']=='enabled': ctl(unit,'disable')
+        if probe(unit)['ActiveState']=='failed': ctl(unit,'reset-failed')  # only the newly created, measured unit
+        row=probe(unit)
+        need((row['ActiveState'],row['SubState'],row['MainPID'],row['UnitFileState'])==('inactive','dead','0','disabled'),
+             'new backend not stopped and disabled; preserve installation evidence')
+    empty_groups({unit[1]},{row['ControlGroup']})
+
+
+def first_existing(dest,v,selected_gateway):
+    from installer.existing_gateway_activation import registered_gateway
+    from host_capabilities import enrollment
+    from public_lifecycle import exclusive_file
+    unit=v.UNITS['backend']; path=unitpath(unit); marker=BASE/'first-install.json'
+    need(enrollment(PRODUCT)==selected_gateway, 'gateway changed before plugin registration')
+    need(not any(os.path.lexists(p) for p in (ACTIVE,PENDING,EPOCH,HISTORY,marker)), 'nonpristine release records')
+    check(None,v,existing_first=True)
+    deployment=os.urandom(16).hex(); marker_body=json.dumps({'schema':1,'revision':dest.name,'deployment':deployment})
+    exclusive_file(marker,marker_body.encode())
+    created={}; primary=None
+    def install(f, body):
+        # Publish a complete, synced inode with NOREPLACE semantics. Remember that inode before
+        # the link, so an interrupt or fsync failure cannot strand a partially published file.
+        with tempfile.NamedTemporaryFile('w', dir=f.parent) as tmp:
+            tmp.write(body); tmp.flush(); os.fsync(tmp.fileno()); inode=os.fstat(tmp.fileno())
+            created[f]=(body,inode)
+            os.link(tmp.name,f)
+        syncdir(f.parent)
+    def ours(f):
+        if not os.path.lexists(f): return False
+        return os.path.samestat(created[f][1],f.lstat())
+    def cleanup():
+        if path in created and ours(path):
+            restore_first_backend(unit,created[path][0])
+        # These are generated install artifacts, never the execution state, journal, profiles or key.
+        for f,(body,_) in reversed(list(created.items())):
+            if ours(f):
+                need(current(f)==body,'generated artifact changed; preserving evidence'); f.unlink(); syncdir(f.parent)
+            else: need(not os.path.lexists(f),'unowned artifact appeared during publication; not removed')
+            del created[f]
+        run('/usr/bin/systemctl','--system','daemon-reload')
+        check(None,v,existing_first=True)
+    try:
+        with registered_gateway(selected_gateway,dest) as gateway:
+            try:
+                binding=gateway.binding
+                need(all(binding[k]==selected_gateway[k] for k in ('scope','unit','fragment_sha256','executable_sha256','home')),
+                     'registered gateway differs from the approved selection')
+                rec=render(dest,['telegram'],v,public=True,existing_binding=binding)
+                bodies=files(rec,v)
+                need(all(current(f) is None for f in bodies), 'pre-existing unmanaged backend unit/configuration')
+                private_dir(CFG); v.initialize()
+                with v.authority():
+                    for f,body in bodies.items():
+                        install(f,body)
+                    # release_boot and namespace verification require ACTIVE and no PENDING. The exclusive lock
+                    # and durable marker make this a provisional read-only boot, never a resumable installation.
+                    install(ACTIVE,json.dumps(rec,sort_keys=True))
+                run('/usr/bin/systemctl','--system','daemon-reload'); check(rec,v)
+                ctl(unit,'start'); identity=backend_generation(unit)
+                await_existing(unit,identity,origins=False)
+                gateway.restart_confirmed()
+                await_existing(unit,identity,origins=True)
+                ctl(unit,'enable'); check(rec,v,live=True); await_existing(unit,identity,origins=True)
+                install(EPOCH,json.dumps(deployment))
+                need(load(ACTIVE)==rec and load(EPOCH)==deployment and current(marker)==marker_body,'first-install publication changed')
+                marker.unlink(); syncdir(BASE)
+            except BaseException as exc:
+                primary=exc
+                if created: cleanup()
+                raise
+    except BaseException as exc:
+        # Even exit-time errors after successful validations must unwind our artifacts. On a
+        # secondary/ambiguous rollback failure retain the marker and refuse all automatic replay.
+        if not os.path.lexists(marker): exclusive_file(marker,marker_body.encode())
+        if created: cleanup()
+        if exc is primary or exc.__context__ is None and primary is None:
+            need(current(marker)==marker_body,'first-install marker changed'); marker.unlink(); syncdir(BASE)
+        raise
+    return {'revision':dest.name,'existing_gateway':selected_gateway['scope'],'mode':'read-only','origins':['backend','telegram-perp','telegram-spot']}
 
 
 def state_digest():
@@ -231,8 +393,42 @@ def args():
     p=argparse.ArgumentParser(allow_abbrev=False);p.add_argument('action',choices='stage install update rollback verify status start stop backup restore-check recover uninstall resume acquire enable-live enable-writes disable-writes'.split());p.add_argument('--revision',type=revision);p.add_argument('--wheelhouse',type=Path);p.add_argument('--cache',type=Path,help='assemble a new --wheelhouse from the four approved offline caches');p.add_argument('--frontends');p.add_argument('--key-file',type=Path);p.add_argument('--archive',type=Path);p.add_argument('--output',type=Path);p.add_argument('--confirm-writers-fenced',action='store_true');p.add_argument('--initialize-pristine',action='store_true');p.add_argument('--expected-generation');p.add_argument('--expected-deployment');return p.parse_args()
 
 
+def record_status():
+    # A snapshot of release records, not proof that the host has no other writers.
+    # Missing records never justify creating a directory or entering rehearsal mode.
+    def snapshot_records():
+        if os.path.lexists(BASE/'first-install.json'):
+            return {'status':'first installation interrupted; review required','revision':None,'roles':None,'pending':True,'deployment':None,'authority':'not probed'}
+        rec=load(ACTIVE); pending=load(PENDING); epoch=load(EPOCH)
+        if rec is not None:
+            need(isinstance(rec,dict) and isinstance(rec.get('roles'),list) and
+                 all(r in ROLES for r in rec['roles']), 'invalid active release record')
+            revision(rec.get('rev'))
+        need(epoch is None or isinstance(epoch,str) and re.fullmatch('[0-9a-f]{32}',epoch),'invalid deployment record')
+        return {'status':'transaction pending' if pending is not None else 'installed' if rec else 'not installed',
+                'revision':(rec or {}).get('rev'),'roles':(rec or {}).get('roles'),
+                'pending':pending is not None,'deployment':epoch,'authority':'not probed'}
+    for ancestor in (BASE,*BASE.parents):
+        try: ancestor.lstat()
+        except FileNotFoundError: continue
+        trusted(ancestor); break
+    if ancestor != BASE:
+        return {'status':'not installed','revision':None,'roles':None,'pending':False,'deployment':None,'authority':'not probed'}
+    need(BASE.is_dir() and BASE.stat().st_mode&0o777==0o700,'expected private deployment directory')
+    fd=os.open(BASE,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        try: fcntl.flock(fd,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        except BlockingIOError: raise LifecycleRefusal('deployment busy; no consistent status snapshot available') from None
+        return snapshot_records()
+    finally:os.close(fd)
+
+
 def main(a=None, *, public=False):
-    a=a or args();os.umask(0o077);need(os.geteuid()==0 and Path('/proc/1/comm').read_text().strip()=='systemd','systemd host and root required')
+    a=a or args();need(os.geteuid()==0 and Path('/proc/1/comm').read_text().strip()=='systemd','systemd host and root required')
+    if a.action=='status':
+        need(not a.cache,'--cache is for install/update only')
+        return record_status()
+    os.umask(0o077)
     if public:
         from public_lifecycle import reject_observer
         reject_observer()
@@ -241,13 +437,15 @@ def main(a=None, *, public=False):
         from public_lifecycle import reject_observer
         reject_observer()
     else:
-        need(run('/usr/bin/systemd-detect-virt','--vm') not in ('','none'),'private offline rehearsal requires a VM');marker=trusted(Path('/etc/kam-private-disposable'));need(marker.is_file() and marker.read_text().strip()=='private-release-prep:'+Path('/etc/machine-id').read_text().strip(),'missing guest-bound disposable rehearsal marker')
+        need(run('/usr/bin/systemd-detect-virt','--vm') not in ('','none'),'private offline rehearsal requires a VM')
+        marker=Path('/etc/kam-private-disposable');need(os.path.lexists(marker),'private rehearsal marker missing; use install.sh for a public installation')
+        need(trusted(marker).is_file() and marker.read_text().strip()=='private-release-prep:'+Path('/etc/machine-id').read_text().strip(),'missing guest-bound disposable rehearsal marker')
     if PRODUCT=='unitrade' and not public:
         from public_lifecycle import reject_observer
         reject_observer()
     private_dir(BASE);fd=os.open(BASE,os.O_RDONLY|os.O_DIRECTORY);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);rec=load(ACTIVE);pending=load(PENDING);cmd=a.action
+    need(not os.path.lexists(BASE/'first-install.json'),'interrupted first installation; independent recovery required; no replay')
     need(not a.cache or cmd in ('install','update'),'--cache is for install/update only')
-    if cmd=='status':return {'revision':(rec or {}).get('rev'),'roles':(rec or {}).get('roles'),'pending':bool(pending),'deployment':load(EPOCH),'authority':'not probed'}
     need(not pending or cmd=='resume','unfinished transaction: resume only');dest=None
     if cmd in ('stage','install','update'):
         need(a.revision and a.wheelhouse,'revision and wheelhouse required')
@@ -277,12 +475,30 @@ def main(a=None, *, public=False):
         need(a.from_deployment==(load(EPOCH) if rec else 'pristine'),'deployment changed after operator confirmation')
         from public_lifecycle import apply_setup
         apply_setup(a,rec,v)
+        if not rec and getattr(a,'selection',None):
+            need(cmd=='install' and a.initialize_pristine and a.frontends=='telegram', 'invalid existing gateway first install')
+            return first_existing(dest,v,a.selection)
     if cmd in ('recover','restore-check'):
         return recover(a.key_file,a.archive,a.output) if cmd=='recover' else {'binding':decode(a.key_file,a.archive)['binding'],'restored':False}
     if cmd=='resume':
         need(a.confirm_writers_fenced,'external fence required');v.fence(False,probe);publish(pending,v);return {'resumed':True,'started':False}
     if cmd!='disable-writes':check(rec,v)
-    if cmd=='verify':check(rec,v,live=True);v.validate(rec,probe);return {'verified':rec['rev'],'roles':rec['roles']}
+    if cmd=='verify':
+        check(rec,v,live=True)
+        if 'existing_hermes' in rec: existing_ready()
+        else: v.validate(rec,probe)
+        return {'verified':rec['rev'],'roles':rec['roles']}
+    if rec and 'existing_hermes' in rec:
+        if cmd in ('acquire','enable-live'):
+            # A separate post-install invocation; never called by first_existing(). The backend
+            # enforces the stronger live peer, writer, generation and journal fences itself.
+            need(a.confirm_writers_fenced and sys.stdin.isatty() and sys.stderr.isatty(), 'independent fenced operator terminal required')
+            check(rec,v,live=True)
+            from installer.ut_system import Host
+            need(set(Host().admin('origins'))=={'backend','telegram-perp','telegram-spot'},'missing native gateway origins')
+            need(input('Type '+cmd+' '+dest.name+': ')==cmd+' '+dest.name,'authority confirmation mismatch')
+            v.operator(cmd,dest); return {'authority':cmd}
+        raise LifecycleRefusal('existing gateway lifecycle transition requires a separately reviewed handoff')
     if cmd in ('enable-writes','acquire','enable-live','disable-writes'):
         need(a.confirm_writers_fenced and sys.stdin.isatty(),'independent fenced operator terminal required');
         if cmd=='enable-writes':v.fence(False,probe)
@@ -344,4 +560,6 @@ def main(a=None, *, public=False):
 
 if __name__=='__main__':
     try:print(json.dumps(main(),sort_keys=True))
-    except Exception as e:sys.exit('refused: '+(str(e) if isinstance(e,ValueError) else type(e).__name__))
+    except Exception as e:
+        from release_lifecycle import public_reason
+        sys.exit('refused: '+public_reason(e))

@@ -32,6 +32,36 @@ class PersistentFenceRefusal(LifecycleRefusal):
 
 
 
+def public_reason(exc):
+    """Render only deliberate refusals or literal diagnostics from installer source.
+
+    In particular, SDK ValueErrors, subprocess argv/output, filesystem paths
+    and exceptions from unrelated helpers also named 'need' are not messages.
+    """
+    if isinstance(exc, LifecycleRefusal):
+        return str(exc)
+    here = Path(__file__).parent
+    frames = list(traceback.walk_tb(exc.__traceback__)) if exc.__traceback__ else []
+    local = [(f.f_code, n) for f, n in frames if Path(f.f_code.co_filename).parent == here]
+    if type(exc) in (ValueError, RuntimeError) and len(exc.args)==1 and type(exc.args[0]) is str and frames:
+        code = frames[-1][0].f_code
+        if (Path(code.co_filename).parent == here and code.co_name in ('need','require') and len(frames)>1):
+            code = frames[-2][0].f_code
+        if Path(code.co_filename).parent == here and exc.args[0] in code.co_consts:
+            return exc.args[0]
+    tag = type(exc).__name__
+    if isinstance(exc,OSError): tag += ':' + errno.errorcode.get(exc.errno or 0,'OSERROR')
+    if local:
+        code,n=local[-1]; tag += ' at '+Path(code.co_filename).name+':'+str(n)
+    return tag + ' (details redacted; inspect the failing step locally)'
+
+
+def gateway_conflict(scope):
+    # Scope is from the hardcoded system/user inventory, never service output.
+    assert scope in ('system','user')
+    return LifecycleRefusal(scope+':hermes-gateway.service is not fenced; the existing gateway and profiles are not adopted or changed. Use a dedicated host or a separate operator-reviewed writer transition; omitting Telegram does not bypass the fence')
+
+
 def guarded_start(rec, variant, start, stop):
     try:
         start(rec, variant)

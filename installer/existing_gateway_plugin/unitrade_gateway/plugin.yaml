@@ -1,0 +1,4 @@
+name: unitrade-gateway
+version: 1.0.0
+description: Socket-only UniTrade desks on the existing Telegram adapter.
+hooks: []

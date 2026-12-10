@@ -4,11 +4,11 @@ import os
 import subprocess
 import time
 from pathlib import Path
-from plugins.trade import backend_admin as admin_api
-from plugins.trade import execution_owner as authority
 import re
 
-from plugins.trade.backend_admin import MIGRATED, UNITS
+# Shared with the distro-Python observer; keep this module product-import-free.
+UNITS = {'telegram':('user','hermes-gateway.service'), 'webtrade':('system','webtrade.service'), 'webtrade2':('system','webtrade2.service')}
+MIGRATED = {role:(scope,'kam-socket-'+unit) for role,(scope,unit) in UNITS.items()}
 
 BACK = ('system', 'kam-trade-backend.service')
 
@@ -99,6 +99,7 @@ class Host:
 
     def probe(self, unit):
         scope, name = unit
+        from plugins.trade import backend_admin as admin_api
         keys = (*admin_api.PROPS, 'DropInPaths','FragmentPath','UnitFileState','NeedDaemonReload')
         cmd = ['/usr/bin/systemctl', *(['--user'] if scope=='user' else []), 'show', '--all', name, *['--property='+k for k in keys]]
         data = dict(line.split('=',1) for line in run(cmd,codes=(0,4)).splitlines() if '=' in line)
@@ -113,7 +114,9 @@ class Host:
         for unit in sorted(others):
             d = self.probe(unit)
             if d['LoadState'] not in ('masked','not-found') or (d['ActiveState'],d['SubState'],d['MainPID']) != ('inactive','dead','0'):
-                raise RuntimeError('uncontrolled writer unit; inventory and fence first: '+':'.join(unit))
+                from release_lifecycle import LifecycleRefusal, gateway_conflict
+                if unit[1]=='hermes-gateway.service': raise gateway_conflict(unit[0])
+                raise LifecycleRefusal('uncontrolled writer unit; inventory and fence first: '+':'.join(unit))
             if unit in canonical:
                 if d['LoadState']=='not-found': missing.append(unit)
                 elif d['UnitFileState'] != 'masked': raise RuntimeError('legacy mask not boot-persistent: '+unit[1])
@@ -127,9 +130,11 @@ class Host:
         for scope,name in missing:
             self.ctl(scope,'mask',name)  # never stop or replace an existing service
         if missing: self.fences(); return
+        from plugins.trade import backend_admin as admin_api
         admin_api.verify_stopped()
 
     def admin(self, action):
+        from plugins.trade import backend_admin as admin_api
         return admin_api.admin_call({'command':action}, self.runtime)
 
     def deps(self, python, release, hermes, selected):

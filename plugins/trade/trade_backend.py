@@ -315,9 +315,9 @@ class TradeBackend:
         self._token = None
         self._journal_fault = False
 
-    def start(self, *, write_admission=None):
+    def start(self, *, write_admission=None, restrict_data_peers=False):
         from . import trade_runtime_identity as identity
-        if (self.root == identity.STATE or self.runtime_dir == identity.RUNTIME) and write_admission is None:
+        if (restrict_data_peers or self.root == identity.STATE or self.runtime_dir == identity.RUNTIME) and write_admission is None:
             raise RuntimeError('managed backend requires peer write admission')
         with self._condition, ExitStack() as cleanup:
             if self._locks is not None:
@@ -363,6 +363,7 @@ class TradeBackend:
             server.settimeout(0.2)
             self._server = server
             self._write_admission = write_admission
+            self._restrict_data_peers = restrict_data_peers
             self._mode = 'read-only'
             self._generation = None
             self._stop.clear()
@@ -534,11 +535,17 @@ class TradeBackend:
                 elif msg.get('method') == 'frontend_origin':
                     # Read-only diagnosis on THIS authenticated connection. Never a grant,
                     # receipt, cached decision or path to _execute / a trading desk.
-                    if set(msg)!={'method','token','desk'} or msg['desk'] not in ('spot','perp') or self._mode!='read-only' or self._write_admission is None:
-                        body={'ok':False,'error':'origin probe unavailable'}
-                    elif self._write_admission(conn,msg['desk'],frontend_only=True) is True:
-                        body={'ok':True,'frontend_origin':True}
-                    else:body={'ok':False,'error':'not a selected frontend peer'}
+                    with self._condition:
+                        refresh = self._restrict_data_peers and self._mode in ('acquired','live')
+                        if (set(msg)!={'method','token','desk'} or msg['desk'] not in ('spot','perp') or
+                                self._mode!='read-only' and not refresh or self._write_admission is None):
+                            body={'ok':False,'error':'origin probe unavailable'}
+                        elif self._write_admission(conn,msg['desk'],frontend_only=True, **({'refresh':True} if refresh else {})) is True:
+                            body={'ok':True,'frontend_origin':True}
+                        else:body={'ok':False,'error':'not a selected frontend peer'}
+                elif self._restrict_data_peers and (self._write_admission is None or
+                        self._write_admission(conn,msg.get('desk','perp')) is not True):
+                    body={'ok':False,'error':'not a selected frontend peer'}
                 elif msg.get('method') == 'status':
                     body = self._status(msg.get('operation_id'))
                 elif msg.get('method') == 'register_preview':
@@ -549,7 +556,7 @@ class TradeBackend:
                     body = self._call(msg)
                 else:
                     body = {'ok':False,'error':'unknown method'}
-            except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+            except (OSError, ValueError, RuntimeError, TypeError, AttributeError, subprocess.SubprocessError):
                 body = {'ok':False,'error':'invalid request or unavailable authority'}
             try:
                 conn.sendall(json.dumps(body,allow_nan=False).encode()+b'\n')
@@ -629,7 +636,9 @@ class TradeBackend:
                         return {'ok':False,'error':'invalid execution owner','operation_id':op}
                     if self._write_admission is not None:
                         try:
-                            admitted = conn is not None and self._write_admission(conn, desk) is True
+                            admitted = conn is not None and self._write_admission(
+                                conn, desk, **({'live_write': True} if self._restrict_data_peers else {})
+                            ) is True
                         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                             admitted = False
                         if not admitted:

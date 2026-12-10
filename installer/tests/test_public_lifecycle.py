@@ -86,7 +86,8 @@ def test_observer_blocks_before_any_mutation(tmp_path,monkeypatch):
 
 @pytest.mark.parametrize('valid',[True,False])
 def test_install_dispatch_exact_inputs(host,monkeypatch,valid):
-    import hashlib, public_inputs, release_provision
+    import hashlib, public_inputs, release_provision, host_capabilities
+    monkeypatch.setattr(host_capabilities,'preflight',lambda *args,**kwargs: None)  # synthetic host only
     calls=[]; rev='a'*40; checkout=host/'checkout';checkout.mkdir()
     monkeypatch.setattr(m,'ROOT',checkout)
     original=Path.read_text
