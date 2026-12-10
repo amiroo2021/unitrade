@@ -30,6 +30,10 @@ def unit_state(role, units=UNITS):
     return dict(line.split('=',1) for line in reply.stdout.splitlines() if '=' in line)
 
 
+CGROUP_ROOT=Path('/sys/fs/cgroup')
+MOUNTINFO=Path('/proc/self/mountinfo')
+
+
 def _cgroup_tree(root, mountinfo):
     """Observe the whole v2 tree, not just an optional systemd property."""
     root=Path(root)
@@ -41,22 +45,24 @@ def _cgroup_tree(root, mountinfo):
             raise ValueError('missing, partial, or overmounted hierarchy')
         # Guard against a stale/unreadable mount. The CLI must be in the service manager namespace.
         from installer import release_namespace
-        def enumerate_complete():
-            (root/'cgroup.controllers').read_text(); (root/'cgroup.procs').read_text()
-            def failed(exc):raise exc
-            return [Path(path) for path,_,_ in os.walk(root,onerror=failed)]
         if release_namespace.captured():
-            with release_namespace.current_tree_view():return enumerate_complete()
+            if (root,mountinfo)!=(CGROUP_ROOT,MOUNTINFO):
+                raise ValueError('unexpected managed hierarchy path')
+            release_namespace.verify()
         else:
-            own=os.stat('/proc/self/ns/cgroup');manager=os.stat('/proc/1/ns/cgroup')
-            if not os.path.samestat(own,manager):raise ValueError('different cgroup namespace')
-            # A nested PID namespace can have its own PID 1. Equal inode numbers
-            # for that pair are not proof that this is the guest manager's full tree.
-            from installer.release_namespace import same_initial_namespace
-            fd=os.open('/proc/1/ns/cgroup',os.O_RDONLY|os.O_CLOEXEC)
-            try:same_initial_namespace(fd)
-            finally:os.close(fd)
-        return enumerate_complete()
+            # Independent privileged operator CLI, not a fallback for a failed managed check.
+            release_namespace.initial_namespaces()
+            if not os.path.samestat(os.stat('/proc/thread-self/ns/cgroup'),os.stat('/proc/1/ns/cgroup')):
+                raise ValueError('different manager cgroup namespace')
+        # The visible directory must actually be the mount named by the exact row.
+        fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            info=dict(line.split(':',1) for line in Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines())
+            if info['mnt_id'].strip()!=match[0][0]:raise ValueError('hidden hierarchy mount')
+        finally:os.close(fd)
+        (root/'cgroup.controllers').read_text(); (root/'cgroup.procs').read_text()
+        def failed(exc):raise exc
+        return [Path(path) for path,_,_ in os.walk(root,onerror=failed)]
     except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as exc:
         # Fixed class and source callsite only: no argv, values or request data.
         import sys,traceback
@@ -65,7 +71,7 @@ def _cgroup_tree(root, mountinfo):
         raise RuntimeError('cannot independently inspect cgroup v2 hierarchy') from exc
 
 
-def verify_stopped(probe=unit_state, cgroups=Path('/sys/fs/cgroup'), mountinfo=Path('/proc/self/mountinfo'), *, units=UNITS, require_mask=True):
+def verify_stopped(probe=unit_state, cgroups=CGROUP_ROOT, mountinfo=MOUNTINFO, *, units=UNITS, require_mask=True):
     properties={}
     for role in units:
         item=probe(role)
@@ -177,7 +183,7 @@ def verify_write_peer(conn, desk, *, manifest, manifest_path, runtime, surfaces,
         alive = select.poll(); alive.register(fd, select.POLLIN)
         if pid <= 0 or alive.poll(0): return False
         from installer import release_namespace
-        if release_namespace.captured():verify_stopped()  # No stale observer after startup or acquisition.
+        if release_namespace.captured():verify_stopped()  # Fresh manager, namespace, mount and writer checks.
         observed = _peer_cgroup(pid)
         role = frontend_peer_role(observed);generation=None;unit=None
         if frontend_only and role is None:return False
@@ -248,7 +254,7 @@ def serve(backend=None, runtime=identity.RUNTIME, manifest_path=identity.MANIFES
         with peer_lock:startup_peers[role]=value
     def deployment_checks():
         # Pending registration is a refusal, not a positive observation. Avoid
-        # repeatedly starting namespace helpers while a cold frontend is itself
+        # repeatedly walking the hierarchy while a cold frontend is itself
         # measuring its first connected peer. The full fence remains mandatory
         # below, including for an empty selection or an old startup receipt.
         with peer_lock:

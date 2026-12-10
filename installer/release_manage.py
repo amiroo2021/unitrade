@@ -16,7 +16,6 @@ import time
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'installer'))
 from release_payload import BASE,PRODUCT,ENV,attest,bound,hashfile,need,revision,run,stage,syncdir,trusted,write
 from release_custody import CFG,DATA,STATE,collect,decode,fingerprint,recover,snapshot
-import release_observer as observer
 
 ACTIVE=BASE/'active.json'; PENDING=BASE/'pending.json';HISTORY=BASE/'previous.json'; EPOCH=BASE/'epoch.json'
 ROLES=('telegram','webtrade','webtrade2')
@@ -74,7 +73,7 @@ def custody_abi(dest):
     src=dest/'source';h=hashlib.sha256()
     inputs=[src/'installer/tradecore-origin.json',*(src/'installer/release-lock'/n for n in ('product.lock','worker.lock','gateway.json','installation-collisions.json'))]
     inputs += [p for p in (src/'plugins/trade').rglob('*') if p.is_file() and 'tests' not in p.parts and '__pycache__' not in p.parts]
-    inputs += [src/'installer'/n for n in ('release_namespace.py','release_observer.py','release_origin_reply.py')]
+    inputs.append(src/'installer/release_namespace.py')
     for p in sorted(inputs):h.update(p.relative_to(src).as_posix().encode()+b'\0'+bytes.fromhex(hashfile(p)))
     return h.hexdigest()
 
@@ -95,7 +94,7 @@ def render(dest,roles,variant):
     if 'telegram' in roles:need((dest/'gateway-serving/plugins/platforms/telegram/adapter.py').read_text()==cfg['telegram_adapter.py'],'gateway serving layout/configuration mismatch')
     for role in chosen:preflight_profile(role)
     bodies=unit_bodies(dest,chosen,variant.UNITS)
-    return dict(schema=1,rev=dest.name,roles=roles,units=bodies,observer=observer.bodies(dest),config=cfg,custody_abi=custody_abi(dest))
+    return dict(schema=1,rev=dest.name,roles=roles,units=bodies,config=cfg,custody_abi=custody_abi(dest))
 
 
 def unit_bodies(dest,chosen,units):
@@ -107,8 +106,7 @@ def unit_bodies(dest,chosen,units):
             if scope=='system':order='Requires=kam-trade-backend.service\nAfter=kam-trade-backend.service'
         else:extra.append(f'Environment=TRADECORE_APEX_SDK_PYTHON={worker} AFTERMATH_WRITE_LOG_PATH={home}/cache/aftermath/diagnostics.jsonl AFTERMATH_SIGNED_TX_DIR={home}/cache/aftermath/signed-tx')
         if role=='backend':
-            order+=' '+observer.SOCKET
-            extra+=['StandardInput=file:/proc/1/ns/cgroup','RuntimeDirectory=kam-trade-backend','StateDirectory=kam-trade-backend','RuntimeDirectoryMode=0700','StateDirectoryMode=0700','TimeoutStopSec=infinity','KillMode=mixed']
+            extra+=['StandardInput=null','RuntimeDirectory=kam-trade-backend','StateDirectory=kam-trade-backend','RuntimeDirectoryMode=0700','StateDirectoryMode=0700','TimeoutStopSec=infinity','KillMode=mixed']
         if PRODUCT=='classic':extra+=['RuntimeDirectory=kam-classic-private','RuntimeDirectoryMode=0700','RuntimeDirectoryPreserve=yes']
         if role=='telegram':extra.extend([f'ReadOnlyPaths={CFG}/telegram_adapter.py','KillSignal=SIGINT'])
         # This private preparation has no external service connectivity by design.
@@ -119,8 +117,9 @@ def unit_bodies(dest,chosen,units):
 
 def files(rec,variant):
     if not rec:return {}
+    need('observer' not in rec,'older observer deployment: no automatic migration')
     need(set(rec['units'])<=variant.UNITS.keys() and set(rec['config'])<={'build.json','frontends.json','telegram_adapter.py','telegram-profile.yaml','telegram-manifest.json'},'invalid managed inventory')
-    return {**observer.inventory(rec,source(rec)),**{unitpath(variant.UNITS[r]):s for r,s in rec['units'].items()},**{({'telegram-profile.yaml':profile('telegram')/'config.yaml','telegram-manifest.json':profile('telegram')/'kam/install_state.json'}.get(n,CFG/n)):s for n,s in rec['config'].items()}}
+    return {**{unitpath(variant.UNITS[r]):s for r,s in rec['units'].items()},**{({'telegram-profile.yaml':profile('telegram')/'config.yaml','telegram-manifest.json':profile('telegram')/'kam/install_state.json'}.get(n,CFG/n)):s for n,s in rec['config'].items()}}
 
 
 def current(p):
@@ -128,11 +127,10 @@ def current(p):
     trusted(p);need(p.is_file() and p.stat().st_nlink==1,'unmanaged hardlink or special file');return p.read_text()
 
 
-def check(rec,variant,*,live=False,stopping=False):
+def check(rec,variant,*,live=False):
     if rec:
         attest(source(rec));need(rec.get('schema')==1 and rec.get('custody_abi')==custody_abi(source(rec)),'release/custody ABI mismatch')
     for p,body in files(rec,variant).items():need(current(p)==body,'unit/configuration drift')
-    if not stopping:observer.check(bool(rec),live)
     for role,u in variant.UNITS.items():
         d=probe(u)
         if rec and role in rec['units']:
@@ -145,17 +143,11 @@ from release_lifecycle import LifecycleRefusal, PersistentFenceRefusal, empty_gr
 
 
 def stop(rec,v):
-    if not rec:return
-    errors=[]
-    for action in (lambda:strict_stop(rec,v,ctl,probe,unitpath,current),lambda:observer.stop(observer.inventory(rec,source(rec)),current,ctl,empty_groups)):
-        try:action()
-        except Exception as exc:errors.append(exc)
-    if errors:raise LifecycleRefusal('; '.join(reason(exc) for exc in errors)) from ExceptionGroup('stop failures',errors)
+    strict_stop(rec,v,ctl,probe,unitpath,current)
 
 
 def start(rec,v):
     need(rec,'not installed');check(rec,v)
-    ctl(('system',observer.SOCKET),'enable','--now');observer.listener(source(rec))
     for r in (['backend'] if PRODUCT=='unitrade' else [])+rec['roles']:
         ctl(v.UNITS[r],'enable','--now');
         if r=='backend':
@@ -196,7 +188,6 @@ def publish(tx,v):
     with v.authority():
         need(load(EPOCH) in (tx['prior_deployment'],tx['deployment']),'deployment changed before publication');need(tx['state']==state_digest(),'custody/generation changed; never replay or restore old state');
         for p in old.keys()|new.keys():need(current(p) in (old.get(p),new.get(p)),'refusing foreign file during publication')
-        observer.publication(old,new,current,empty_groups)
         names=set();groups=set()
         for r in set((before or {}).get('units',{}))|set((after or {}).get('units',{})):
             u=v.UNITS[r];d=probe(u);names.add(u[1]);groups.add(d['ControlGroup'])
@@ -217,18 +208,26 @@ def publish(tx,v):
 
 
 def args():
-    p=argparse.ArgumentParser(allow_abbrev=False);p.add_argument('action',choices='stage install update rollback verify status start stop backup restore-check recover uninstall resume acquire enable-live enable-writes disable-writes'.split());p.add_argument('--revision',type=revision);p.add_argument('--wheelhouse',type=Path);p.add_argument('--frontends');p.add_argument('--key-file',type=Path);p.add_argument('--archive',type=Path);p.add_argument('--output',type=Path);p.add_argument('--confirm-writers-fenced',action='store_true');p.add_argument('--initialize-pristine',action='store_true');p.add_argument('--expected-generation');p.add_argument('--expected-deployment');return p.parse_args()
+    p=argparse.ArgumentParser(allow_abbrev=False);p.add_argument('action',choices='stage install update rollback verify status start stop backup restore-check recover uninstall resume acquire enable-live enable-writes disable-writes'.split());p.add_argument('--revision',type=revision);p.add_argument('--wheelhouse',type=Path);p.add_argument('--cache',type=Path,help='assemble a new --wheelhouse from the four approved offline caches');p.add_argument('--frontends');p.add_argument('--key-file',type=Path);p.add_argument('--archive',type=Path);p.add_argument('--output',type=Path);p.add_argument('--confirm-writers-fenced',action='store_true');p.add_argument('--initialize-pristine',action='store_true');p.add_argument('--expected-generation');p.add_argument('--expected-deployment');return p.parse_args()
 
 
 def main():
     a=args();os.umask(0o077);need(os.geteuid()==0 and Path('/proc/1/comm').read_text().strip()=='systemd','disposable systemd guest root only');need(run('/usr/bin/systemd-detect-virt','--vm') not in ('','none'),'virtual machine required');marker=trusted(Path('/etc/kam-private-disposable'));need(marker.is_file() and marker.read_text().strip()=='private-release-prep:'+Path('/etc/machine-id').read_text().strip(),'missing guest-bound disposable rehearsal marker');private_dir(BASE);fd=os.open(BASE,os.O_RDONLY|os.O_DIRECTORY);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);rec=load(ACTIVE);pending=load(PENDING);cmd=a.action
+    need(not a.cache or cmd in ('install','update'),'--cache is for install/update only')
     if cmd=='status':return {'revision':(rec or {}).get('rev'),'roles':(rec or {}).get('roles'),'pending':bool(pending),'deployment':load(EPOCH),'authority':'not probed'}
     need(not pending or cmd=='resume','unfinished transaction: resume only');dest=None
     if cmd in ('stage','install','update'):
         need(a.revision and a.wheelhouse,'revision and wheelhouse required')
         # A bound re-exec need not provision its own immutable target again. Still attest the exact target below.
         dest=BASE/'releases'/a.revision
-        if cmd=='stage' or ROOT!=dest/'source' or Path(sys.prefix)!=dest/'product': dest=stage(a.revision,a.wheelhouse)
+        if cmd=='stage' or ROOT!=dest/'source' or Path(sys.prefix)!=dest/'product':
+            if a.cache:
+                need(a.confirm_writers_fenced,'external writer inventory/fence required')
+                need(cmd!='update' or (a.key_file and a.archive and not a.initialize_pristine),'update requires backup, not initialization')
+                bound(ROOT,a.revision)
+                from release_provision import manifest,prepare
+                spec=manifest();prepare(spec,{role:a.cache/role for role in spec},a.wheelhouse)
+            dest=stage(a.revision,a.wheelhouse)
         if cmd=='stage':return {'sealed':dest.name}
     if not dest:
         if cmd=='rollback':need(rec and load(HISTORY),'no prior installed release');dest=source(load(HISTORY))
@@ -245,7 +244,7 @@ def main():
         return recover(a.key_file,a.archive,a.output) if cmd=='recover' else {'binding':decode(a.key_file,a.archive)['binding'],'restored':False}
     if cmd=='resume':
         need(a.confirm_writers_fenced,'external fence required');v.fence(False,probe);publish(pending,v);return {'resumed':True,'started':False}
-    if cmd!='disable-writes':check(rec,v,stopping=cmd=='stop')
+    if cmd!='disable-writes':check(rec,v)
     if cmd=='verify':check(rec,v,live=True);v.validate(rec,probe);return {'verified':rec['rev'],'roles':rec['roles']}
     if cmd in ('enable-writes','acquire','enable-live','disable-writes'):
         need(a.confirm_writers_fenced and sys.stdin.isatty(),'independent fenced operator terminal required');
