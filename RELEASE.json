@@ -1,7 +1,7 @@
 {
   "product": "unitrade",
   "status": "alpha",
-  "release_series": "0.1.0a6",
+  "release_series": "0.1.0a7",
   "tradecore_version": "0.1.0a6",
   "wheel": "tradecore-0.1.0a6-py3-none-any.whl",
   "wheel_sha256": "f80187704a0306ce367d7f4265df6e60e582bd7adfe8aca3ebe210ca10bb68e7",

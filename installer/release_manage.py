@@ -14,11 +14,19 @@ import tempfile
 import time
 
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'installer'))
-from release_payload import BASE,PRODUCT,ENV,attest,bound,hashfile,need,revision,run,stage,syncdir,trusted,write
+from release_payload import BASE,PRODUCT,ENV,attest,bound,hashfile,need,revision,run,stage as stage_payload,syncdir,trusted,write
 from release_custody import CFG,DATA,STATE,collect,decode,fingerprint,recover,snapshot
+from backtest_extension import check_layout, directives, sealed, selection
 
 ACTIVE=BASE/'active.json'; PENDING=BASE/'pending.json';HISTORY=BASE/'previous.json'; EPOCH=BASE/'epoch.json'
 ROLES=('telegram','webtrade','webtrade2')
+
+
+def stage(rev, house):
+    dest = stage_payload(rev, house)
+    # An existing sealed revision may have been staged before an operator opted in.
+    sealed(dest, selected=selection())
+    return dest
 
 
 def selected(value):
@@ -89,12 +97,14 @@ def render(dest,roles,variant,public=False):
         if PRODUCT=='unitrade':
             from installer.ut_system import Host
             Host().linger()
-        from release_telegram import initial_config
-        from adapter_wiring import apply_adapter_wiring,verify_adapter_wiring
+        from release_telegram import ADAPTER, render_managed
+        ext = sealed(dest, selected=selection())
+        check_layout(ext, serving=False)
         preflight_profile('telegram');trusted(telegram_target);need((site/'hermes_cli/main.py').is_file(),'missing locked Hermes gateway')
         with tempfile.TemporaryDirectory() as tmp:
-            import shutil
-            root=Path(tmp)/'gateway';target=root/telegram_target.relative_to(site);target.parent.mkdir(parents=True);shutil.copyfile(telegram_target,target);stub=Path(tmp)/'profile';stub.mkdir();(stub/'config.yaml').write_text(initial_config(profile('telegram')));result=apply_adapter_wiring(hermes_root=root,hermes_home=stub,capabilities=['trade']);need(result['ok'] and verify_adapter_wiring(hermes_root=root,capabilities=['trade'])[0],'unsupported Telegram adapter');cfg['telegram_adapter.py']=target.read_text();cfg['telegram-profile.yaml']=(stub/'config.yaml').read_text();cfg['telegram-manifest.json']=json.dumps({'capabilities':{'trade':True}})+'\n'
+            cfg['telegram_adapter.py'], cfg['telegram-profile.yaml'] = render_managed(
+                telegram_target, profile('telegram'), Path(tmp), ext, dest/'gateway-serving'/ADAPTER)
+        cfg['telegram-manifest.json']=json.dumps({'capabilities':{'trade':True}})+'\n'
     if 'telegram' in roles:need((dest/'gateway-serving/plugins/platforms/telegram/adapter.py').read_text()==cfg['telegram_adapter.py'],'gateway serving layout/configuration mismatch')
     for role in chosen:preflight_profile(role)
     bodies=unit_bodies(dest,chosen,variant.UNITS,public=public)
@@ -115,7 +125,7 @@ def unit_bodies(dest,chosen,units,public=None):
         if role=='backend':
             extra+=['StandardInput=null','RuntimeDirectory=kam-trade-backend','StateDirectory=kam-trade-backend','RuntimeDirectoryMode=0700','StateDirectoryMode=0700','TimeoutStopSec=infinity','KillMode=mixed']
         if PRODUCT=='classic':extra+=['RuntimeDirectory=kam-classic-private','RuntimeDirectoryMode=0700','RuntimeDirectoryPreserve=yes']
-        if role=='telegram':extra.extend([f'ReadOnlyPaths={CFG}/telegram_adapter.py','KillSignal=SIGINT'])
+        if role=='telegram':extra.extend([f'ReadOnlyPaths={CFG}/telegram_adapter.py','KillSignal=SIGINT',*directives(sealed(dest))])
         # This private preparation has no external service connectivity by design.
         if not public: extra+=['IPAddressDeny=any','IPAddressAllow=localhost']
         extra+=['Environment=HERMES_DISABLE_LAZY_INSTALLS=1 UV_OFFLINE=1 PIP_NO_INDEX=1','Environment=WEBTRADE2_WRITE_ENABLED=0 WEBTRADE2_DRY_RUN=1 WEBTRADE2_LADDER_ENABLED=0']
@@ -296,6 +306,8 @@ def main(a=None, *, public=False):
     if cmd not in ('backup','uninstall'):
         roles=selected(a.frontends) if a.frontends is not None else (rec or {}).get('roles',[])
         if cmd=='rollback':roles=load(HISTORY)['roles']
+        if cmd=='update' and rec and 'telegram' in roles and 'telegram' in rec['roles'] and sealed(source(rec)) is not None:
+            need(sealed(dest) is not None, 'update would drop the active Telegram extension')
         after=render(dest,roles,v,public=public)
         if rec:need(after['custody_abi']==rec['custody_abi'],'incompatible custody code/dependencies: reviewed migration required')
         if cmd=='rollback':need(after==load(HISTORY),'previous release/unit selection no longer reproducible')

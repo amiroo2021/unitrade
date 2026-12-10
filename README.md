@@ -7,7 +7,7 @@ One read-only-by-default backend serves every frontend over an authenticated loc
 Use a dedicated Debian 12 x86-64 host with Linux 6.12, systemd, the full initial PID/cgroup v2 hierarchy, working system and root user managers, CPython 3.11 with venv, Git, bubblewrap, util-linux and CA certificates. Enable the persistent root user manager (`loginctl enable-linger root`) when provisioning the OS. Run from a root terminal in a root-controlled parent directory. Do not install on top of a different trading deployment. Historical observer-based UniTrade and Giant migration are excluded.
 
 ```sh
-git clone --branch v0.1.0a6 --single-branch https://github.com/amiroo2021/unitrade.git
+git clone --branch v0.1.0a7 --single-branch https://github.com/amiroo2021/unitrade.git
 cd unitrade
 ./install.sh
 # Later, in this checkout:

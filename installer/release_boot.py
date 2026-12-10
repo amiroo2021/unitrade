@@ -20,6 +20,8 @@ def boot(role):
     need(not os.getenv('PYTHONPATH') and not os.getenv('PYTHONHOME') and sys.flags.isolated,'ambient import path');os.environ['TRADECORE_APEX_SDK_PYTHON']=str(dest/'worker/bin/python')
     if PRODUCT=='classic' or role=='backend':run(sys.executable,'-IB',ROOT/'installer/release_ready.py')
     if role=='telegram':
+        from backtest_extension import check_layout, sealed
+        check_layout(sealed(dest), serving=True)
         gateway=dest/'gateway-serving';need((gateway/'hermes_cli/main.py').is_file(),'locked gateway missing');sys.path.insert(0,str(gateway))
         from pin_trade_src import install_trade_finder
         install_trade_finder(str(ROOT))
