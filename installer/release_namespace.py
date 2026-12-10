@@ -22,7 +22,7 @@ _PID=0x20000000
 _INIT_CGROUP=0xeffffffb
 _INIT_PID=0xeffffffc
 _pinned=None
-_measurement=threading.Lock()
+_measurement=threading.RLock()
 
 
 def captured():return _pinned is not None
@@ -119,6 +119,24 @@ def verify():
 
 
 from contextlib import contextmanager
+
+@contextmanager
+def current_tree_view():
+    # The one-shot helper itself creates and removes a cgroup. Finish that
+    # activation before walking the full tree, with no intervening request
+    # from this backend. Never skip a vanished directory or accept partial IO.
+    with _measurement:
+        verify()
+        end=time.monotonic()+3
+        while True:
+            row=obs.show(obs.SERVICE)
+            require(obs.owned(obs.SERVICE,row) and row['Result']=='success')
+            if obs.idle(row):
+                try:Path('/sys/fs/cgroup/system.slice',obs.SERVICE).stat()
+                except FileNotFoundError:break
+            require(time.monotonic()<end);time.sleep(.025)
+        yield
+
 
 @contextmanager
 def observation(data,control,flags,nonce):

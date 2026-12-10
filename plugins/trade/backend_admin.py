@@ -41,9 +41,12 @@ def _cgroup_tree(root, mountinfo):
             raise ValueError('missing, partial, or overmounted hierarchy')
         # Guard against a stale/unreadable mount. The CLI must be in the service manager namespace.
         from installer import release_namespace
+        def enumerate_complete():
+            (root/'cgroup.controllers').read_text(); (root/'cgroup.procs').read_text()
+            def failed(exc):raise exc
+            return [Path(path) for path,_,_ in os.walk(root,onerror=failed)]
         if release_namespace.captured():
-            # Sealed backend: never replace a missing/drifted observer with a direct read.
-            release_namespace.verify()
+            with release_namespace.current_tree_view():return enumerate_complete()
         else:
             own=os.stat('/proc/self/ns/cgroup');manager=os.stat('/proc/1/ns/cgroup')
             if not os.path.samestat(own,manager):raise ValueError('different cgroup namespace')
@@ -53,10 +56,12 @@ def _cgroup_tree(root, mountinfo):
             fd=os.open('/proc/1/ns/cgroup',os.O_RDONLY|os.O_CLOEXEC)
             try:same_initial_namespace(fd)
             finally:os.close(fd)
-        (root/'cgroup.controllers').read_text(); (root/'cgroup.procs').read_text()
-        def failed(exc): raise exc
-        return [Path(path) for path,_,_ in os.walk(root,onerror=failed)]
+        return enumerate_complete()
     except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as exc:
+        # Fixed class and source callsite only: no argv, values or request data.
+        import sys,traceback
+        last=traceback.extract_tb(exc.__traceback__)[-3:]
+        print('cgroup observation refused: '+type(exc).__name__+' '+','.join(Path(f.filename).name+':'+str(f.lineno) for f in last),file=sys.stderr,flush=True)
         raise RuntimeError('cannot independently inspect cgroup v2 hierarchy') from exc
 
 
@@ -242,6 +247,14 @@ def serve(backend=None, runtime=identity.RUNTIME, manifest_path=identity.MANIFES
     def remember(role,value):
         with peer_lock:startup_peers[role]=value
     def deployment_checks():
+        # Pending registration is a refusal, not a positive observation. Avoid
+        # repeatedly starting namespace helpers while a cold frontend is itself
+        # measuring its first connected peer. The full fence remains mandatory
+        # below, including for an empty selection or an old startup receipt.
+        with peer_lock:
+            if any(set(parts) & boot_surfaces and role not in startup_peers
+                   for role,parts in identity.FRONTEND_SURFACES.items()):
+                raise RuntimeError('waiting for selected frontend socket observation')
         verify_stopped()  # All legacy writers, independent of the origin policy.
         if identity.required_surfaces(policy_path) != boot_surfaces:
             raise RuntimeError('frontend policy changed; backend restart required')
