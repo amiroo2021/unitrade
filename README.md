@@ -11,7 +11,7 @@ Ubuntu 24.04 LTS and Debian are primary installer targets on x86-64. Run from a 
 The first-install acceptance sequence is: discover the active service and profile; install dependencies; register `unitrade-gateway` alongside the profile’s existing plugins; start only the UniTrade backend with writes disabled; then ask the operator before restarting **the same gateway unit**. Success requires both `/trade` and `/tradespot` registrations to reach that backend. Neither this restart confirmation nor successful verification authorizes live execution. An optional diagnostic, `/usr/bin/python3 -IB installer/host_capabilities.py`, is not an installation step or proof that the routes work.
 
 ```sh
-git clone --branch v0.1.0a8 --single-branch https://github.com/amiroo2021/unitrade.git
+git clone --branch v0.1.0a9 --single-branch https://github.com/amiroo2021/unitrade.git
 cd unitrade
 ./install.sh
 # After install, confirm the selected release and serving origins:
@@ -31,7 +31,7 @@ WebTrade requires `WEB_PASSWORD` and `WEB_SESSION_SECRET`; WebTrade2 uses `WEBTR
 
 `./release status` shows the installed revision and pending changes; `./release verify` checks selected services and origins. Inspect selected units with `systemctl status kam-trade-backend.service kam-socket-webtrade.service kam-socket-webtrade2.service` and `systemctl --user status kam-socket-hermes-gateway.service`. Do not restart a writer to change interfaces.
 
-On an **existing Hermes gateway**, v0.1.0a8 supports first installation, not automated version update or downgrade. See the [binding and failure recovery notes](installer/EXISTING-HERMES-BINDING.md). The following update instructions are for the dedicated managed layout only.
+On an **existing Hermes gateway**, v0.1.0a9 supports first installation, not automated version update or downgrade. See the [binding and failure recovery notes](installer/EXISTING-HERMES-BINDING.md). The following update instructions are for the dedicated managed layout only.
 
 Before updating, independently inventory and fence external writers, resolve unfinished or ambiguous operations, and establish read-only/legacy ownership. The confirmation does not replace local ownership and journal checks. Authenticated encrypted backups are under `/var/backups/unitrade-release/`; protect a separate copy of `/etc/unitrade-release-keys/backup.key`. `./update.sh --rollback` can select the authenticated prior compatible revision when ownership and deployment still match. It never rolls economic state backwards. After any refusal or interruption keep journals, key and archives; inspect status rather than replaying operations.
 

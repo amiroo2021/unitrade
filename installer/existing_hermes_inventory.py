@@ -41,7 +41,7 @@ def check_groups(root, groups, row, backend_pid, *, live=True):
                 raise ValueError('competing writer cgroup')
 
 
-def inactive(conn, name, persistent_mask):
+def inactive(conn, name, persistent_mask, *, allow_dormant_gateway=False):
     from dbus.exceptions import DBusException
     def rpc(method):
         return conn.call_blocking(peer._SYSTEMD, '/org/freedesktop/systemd1', peer._SYSTEMD+'.Manager',
@@ -51,13 +51,14 @@ def inactive(conn, name, persistent_mask):
         if e.get_dbus_name() not in ('org.freedesktop.DBus.Error.FileNotFound',
                                      'org.freedesktop.systemd1.NoSuchUnitFile'): raise
         state = 'not-found'
-    if state not in (('masked',) if persistent_mask else ('masked','not-found')):
+    dormant = allow_dormant_gateway and name == peer._GATEWAY and state == 'disabled' and not persistent_mask
+    if not dormant and state not in (('masked',) if persistent_mask else ('masked','not-found')):
         raise ValueError('competing writer file is not fenced')
     try: path = rpc('GetUnit')
     except DBusException as e:
         if e.get_dbus_name() == 'org.freedesktop.systemd1.NoSuchUnit': return
         raise
-    for iface,key,expected in [('Unit','Id',name),('Unit','LoadState',state),('Unit','ActiveState','inactive'),
+    for iface,key,expected in [('Unit','Id',name),('Unit','LoadState','loaded' if dormant else state),('Unit','ActiveState','inactive'),
                               ('Unit','SubState','dead'),('Service','MainPID',0),('Unit','NeedDaemonReload',False)]:
         value = conn.call_blocking(peer._SYSTEMD,path,'org.freedesktop.DBus.Properties','Get','ss',
                                    (peer._SYSTEMD+'.'+iface,key),timeout=3)
@@ -108,7 +109,8 @@ def inspect(mode, scope, fragment_hash, exe_hash):
         for name in sorted(NAMES):
             unit = domain,name
             if unit == (scope,peer._GATEWAY) or unit == BACK and backend_pid is not None: continue
-            inactive(conn,name,persistent_mask=mode == 'live' and unit in UNITS.values())
+            inactive(conn,name,persistent_mask=mode == 'live' and unit in UNITS.values(),
+                     allow_dormant_gateway=mode != 'live' and domain != scope and name == peer._GATEWAY)
     with peer._manager('unix:path=/run/systemd/private',1) as system:
         inventory('system',system)
         if scope == 'system' and user_manager_absent(system):

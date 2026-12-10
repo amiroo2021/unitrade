@@ -307,7 +307,7 @@ def dispatch(a):
     rev = m.revision(inputs.select_revision(PRODUCT, m.ROOT))
     head = m.run('/usr/bin/git','-C',m.ROOT,'rev-parse','HEAD')
     if not rec and action == 'install':
-        need(rev == head, 'checkout is not the approved published release; first install will not switch revisions (a8 must be published first)')
+        need(rev == head, 'checkout is not the approved published release; first install will not switch revisions (the selected tag must be published first)')
     if action=='install' and rec: need(rec['rev']==rev, 'use update.sh for a new release')
     with tempfile.TemporaryDirectory(dir=trusted(Path('/opt')), prefix='release-inputs-') as work:
         work=Path(work)

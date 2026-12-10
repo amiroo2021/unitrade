@@ -164,6 +164,9 @@ def manager_check(scope, product, *, identify_gateway=False):
             tuple(d[k] for k in names) == ('loaded','active','running','enabled') and
             re.fullmatch('[1-9][0-9]*', d['MainPID']) and int(d['MainPID']) > 1):
         return ('RUNNING GATEWAY', label, state)
+    if (identify_gateway and product == 'unitrade' and tuple(d[k] for k in names) ==
+            ('loaded','inactive','dead','disabled') and d['MainPID'] == '0'):
+        return ('DORMANT', label, state+'; no main process')
     if product == 'unitrade' and scope == 'user' and d['LoadState'] == 'masked' and d['UnitFileState'] != 'masked':
         return ('CONFLICT', label, state+'; the UniTrade legacy gateway fence requires a boot-persistent mask. No units were changed.')
     if not (d['LoadState'] in ('not-found','masked') and d['ActiveState'] == 'inactive' and d['MainPID'] == '0'
@@ -199,6 +202,9 @@ def gateway_selection(product):
     running = [i for i,row in enumerate(rows) if row[0] == 'RUNNING GATEWAY']
     if len(running) == 1:
         i = running[0]; other = rows[1-i][0]
+        if other == 'DORMANT':
+            rows[1-i] = ('OK', *rows[1-i][1:])  # Candidate only; enrollment checks residual writers.
+            return scopes[i], rows
         if other == 'OK' or (i == 0 and other == 'NO MANAGER'):
             return scopes[i], rows
     return None, rows
