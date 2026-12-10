@@ -1,0 +1,357 @@
+"""Offline-release utility and local operator plane. Never submit an exchange request."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import select
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import uuid
+
+from . import trade_runtime_identity as identity
+
+# The prior gateway is a user unit; the web processes are system units.
+UNITS = {'telegram':('user','hermes-gateway.service'), 'webtrade':('system','webtrade.service'), 'webtrade2':('system','webtrade2.service')}
+MIGRATED = {role:(scope,'kam-socket-'+unit) for role,(scope,unit) in UNITS.items()}
+PROPS = ('LoadState','ActiveState','SubState','MainPID','ControlGroup')
+
+
+def unit_state(role, units=UNITS):
+    scope, unit=units[role]
+    cmd=['/usr/bin/systemctl']+(['--user'] if scope=='user' else [])+['show',unit]+['--property='+k for k in PROPS]
+    env={'PATH':'/usr/bin:/bin','XDG_RUNTIME_DIR':'/run/user/0','LC_ALL':'C'}
+    reply=subprocess.run(cmd,env=env,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=5,check=True)
+    return dict(line.split('=',1) for line in reply.stdout.splitlines() if '=' in line)
+
+
+def _cgroup_tree(root, mountinfo):
+    """Observe the whole v2 tree, not just an optional systemd property."""
+    root=Path(root)
+    try:
+        mounts=[row.split() for row in Path(mountinfo).read_text().splitlines()]
+        match=[row for row in mounts if len(row)>8 and row[4]==str(root)]
+        if (len(match)!=1 or match[0][3]!='/' or match[0][match[0].index('-')+1]!='cgroup2'
+                or any(row[4].startswith(str(root)+'/') for row in mounts)):
+            raise ValueError('missing, partial, or overmounted hierarchy')
+        # Guard against a stale/unreadable mount. The CLI must be in the service manager namespace.
+        from installer import release_namespace
+        if release_namespace.captured():
+            # Sealed backend: never replace a missing/drifted observer with a direct read.
+            release_namespace.verify()
+        else:
+            own=os.stat('/proc/self/ns/cgroup');manager=os.stat('/proc/1/ns/cgroup')
+            if not os.path.samestat(own,manager):raise ValueError('different cgroup namespace')
+            # A nested PID namespace can have its own PID 1. Equal inode numbers
+            # for that pair are not proof that this is the guest manager's full tree.
+            from installer.release_namespace import same_initial_namespace
+            fd=os.open('/proc/1/ns/cgroup',os.O_RDONLY|os.O_CLOEXEC)
+            try:same_initial_namespace(fd)
+            finally:os.close(fd)
+        (root/'cgroup.controllers').read_text(); (root/'cgroup.procs').read_text()
+        def failed(exc): raise exc
+        return [Path(path) for path,_,_ in os.walk(root,onerror=failed)]
+    except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as exc:
+        raise RuntimeError('cannot independently inspect cgroup v2 hierarchy') from exc
+
+
+def verify_stopped(probe=unit_state, cgroups=Path('/sys/fs/cgroup'), mountinfo=Path('/proc/self/mountinfo'), *, units=UNITS, require_mask=True):
+    properties={}
+    for role in units:
+        item=probe(role)
+        loads={'masked'} if require_mask else {'masked','loaded','not-found'}
+        if (item.get('LoadState') not in loads or (item.get('ActiveState'),item.get('SubState'),item.get('MainPID')) != ('inactive','dead','0')):
+            raise RuntimeError('pre-gate service not stopped and masked: '+role)
+        properties[role]=item
+    observed=_cgroup_tree(cgroups,mountinfo)
+    for role, (_, unit) in units.items():
+        reported=properties[role]['ControlGroup']
+        if reported and (not reported.startswith('/') or '..' in Path(reported).parts):
+            raise RuntimeError('invalid unit cgroup')
+        expected=cgroups/reported.lstrip('/') if reported else None
+        # Inactive units can have ControlGroup=''. Check *every* matching unit
+        # subtree; populated includes descendants even if the unit leader exited.
+        for group in observed:
+            if group.name!=unit and group!=expected: continue
+            try: events=dict(row.split() for row in (group/'cgroup.events').read_text().splitlines())
+            except (OSError, ValueError) as exc: raise RuntimeError('unobservable residual cgroup: '+role) from exc
+            if events.get('populated')!='0': raise RuntimeError('pre-gate service still populated: '+role)
+    return True
+
+
+def verify_migrated(manifest, runtime, probe=lambda role:unit_state(role,MIGRATED), *,
+                    surfaces=frozenset(identity.SURFACES), epoch=None):
+    if 'backend' not in surfaces or not surfaces <= identity.SURFACES.keys():
+        raise ValueError('invalid required origin surfaces')
+    def main_pid(role):
+        if role == 'backend': return os.getpid()
+        unit = probe(role)
+        if unit['LoadState'] != 'loaded' or unit['ActiveState'] != 'active': raise ValueError()
+        return int(unit['MainPID'])
+
+    result={}
+    processes={}
+    # Re-measure this interpreter's installed dependency on every origin verification.
+    identity.validate_contract(manifest)
+    core=identity.measure_core(manifest.get('tradecore'))
+    boot_epoch=(runtime/'epoch').read_text()
+    for surface, anchors in identity.SURFACES.items():
+        if surface not in surfaces: continue
+        role='telegram' if surface.startswith('telegram-') else surface
+        try:
+            if role not in processes:
+                pid = main_pid(role)
+                if pid <= 0: raise ValueError()
+                processes[role] = (pid, identity.generation(pid))
+            pid, generation = processes[role]
+            report=identity.origin_json((runtime/f'{surface}.{pid}.origins.json').read_text())
+            if (set(report) != {'schema','pid','generation','revision','surface','epoch','tradecore','modules','binding'} or
+                type(report['schema']) is not int or report['schema']!=2 or type(report['pid']) is not int or
+                report['binding']!=identity.expected_binding(manifest,surface,core) or
+                report['pid']!=pid or report['generation']!=generation or
+                report['revision']!=manifest['revision'] or report['surface']!=surface or
+                report['epoch']!=boot_epoch or (epoch is not None and report['epoch']!=epoch) or
+                report.get('tradecore')!=core or set(report['modules'])!=set(anchors)):
+                raise ValueError()
+            for name, anchor in anchors.items():
+                m=report['modules'][name]
+                expected=Path(manifest['root']).joinpath(*name.split('.')).with_suffix('.py')
+                blob=manifest['modules'][name]
+                if (m!=dict(anchor=anchor,path=str(expected),blob=blob) or expected.resolve(strict=True)!=expected or
+                    identity.blob_id(expected.read_bytes())!=blob): raise ValueError()
+            result[surface]=report
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            raise RuntimeError('missing or stale in-process build evidence: '+surface) from exc
+    # A unit may restart during collection. Never combine two Telegram processes,
+    # or count reports for a process that the service manager has since replaced.
+    for role, (pid, generation) in processes.items():
+        try:
+            if main_pid(role) != pid or identity.generation(pid) != generation: raise ValueError()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError('stale process during origin verification: '+role) from exc
+    if (runtime/'epoch').read_text()!=boot_epoch: raise RuntimeError('stale backend epoch')
+    return result
+
+
+def frontend_peer_role(cgroup):
+    """Only an observable unified cgroup can distinguish managed peers from operators."""
+    rows = [line[3:] for line in cgroup.splitlines() if line.startswith('0::')]
+    if len(rows) != 1 or not rows[0].startswith('/') or '..' in Path(rows[0]).parts:
+        raise RuntimeError('cannot classify socket peer')
+    parts = Path(rows[0]).parts
+    if 'unitrade-origin-observer.service' in parts:
+        raise RuntimeError('namespace observer is not an execution peer')
+    if any(unit in parts for _, unit in UNITS.values()):
+        raise RuntimeError('legacy frontend cannot submit')
+    roles = [role for role, (_, unit) in MIGRATED.items() if unit in parts]
+    if len(roles) > 1: raise RuntimeError('ambiguous frontend role')
+    return roles[0] if roles else None
+
+
+def _peer_cgroup(pid):
+    return Path(f'/proc/{pid}/cgroup').read_text()
+
+
+def _peer_pidfd(conn):
+    # SO_PEERPIDFD is Linux UAPI; Python 3.11 does not expose the constant.
+    try: return conn.getsockopt(socket.SOL_SOCKET, getattr(socket, 'SO_PEERPIDFD', 77))
+    except OSError as exc: raise RuntimeError('SO_PEERPIDFD required for live admission') from exc
+
+
+def verify_write_peer(conn, desk, *, manifest, manifest_path, runtime, surfaces, epoch, frontend_only=False, remember=None):
+    # Never use a caller-supplied pid, role, generation or socket token as origin.
+    # Linux SO_PEERPIDFD binds liveness to the CONNECTING process, not a reused PID.
+    pid, _, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    fd = _peer_pidfd(conn)
+    try:
+        alive = select.poll(); alive.register(fd, select.POLLIN)
+        if pid <= 0 or alive.poll(0): return False
+        from installer import release_namespace
+        if release_namespace.captured():verify_stopped()  # No stale observer after startup or acquisition.
+        observed = _peer_cgroup(pid)
+        role = frontend_peer_role(observed);generation=None;unit=None
+        if frontend_only and role is None:return False
+        if role is not None:
+            selected = set(identity.FRONTEND_SURFACES[role])
+            if not selected <= surfaces or (role != 'telegram' and desk != 'perp'): return False
+            if release_namespace.captured():unit=release_namespace.frontend_unit(role,pid,observed)
+            policy = manifest_path.with_name('frontends.json')
+            if identity.required_surfaces(policy) != surfaces or identity.origin_json(manifest_path.read_bytes()) != manifest:
+                return False
+            reports = verify_migrated(manifest, runtime, surfaces=selected | {'backend'}, epoch=epoch)
+            generation = identity.generation(pid)
+            if any((reports[s]['pid'], reports[s]['generation']) != (pid, generation) for s in selected):
+                return False
+            if identity.required_surfaces(policy) != surfaces: return False
+            if unit is not None and release_namespace.frontend_unit(role,pid,observed)!=unit:return False
+        # Unmanaged token-holding host clients retain their existing operator trust.
+        if _peer_cgroup(pid)!=observed or alive.poll(0):return False
+        if frontend_only and role is not None and remember is not None:remember(role,(pid,generation,epoch,unit))
+        return True
+    finally:
+        os.close(fd)
+
+
+def control(backend, message, verify):
+    action=message.get('command')
+    if action=='status': return backend.admin_status()
+    if action=='acquire': backend.acquire_execution()
+    elif action=='reclaim': backend.reclaim_stale_owner()
+    elif action=='origins': return verify()
+    elif action=='enable-live':
+        # Do not advertise live admission on kernels lacking the required peer handle.
+        left, right = socket.socketpair()
+        with left, right:
+            os.close(_peer_pidfd(right))
+        verify(); backend.enable_live_writes()
+    elif action=='drain': backend.drain()
+    elif action=='reconcile': return backend.reconcile(message['operation_id'],message.get('outcome'),message.get('evidence'))
+    elif action=='transfer':
+        backend.transfer_to_legacy()
+        from . import execution_owner as authority
+        with authority.transition(backend.owner_file):
+            owner=authority.load_owner(backend.owner_file)
+            if not owner or owner['owner']!='legacy': raise RuntimeError('no durable legacy transfer receipt')
+            return dict(backend.admin_status(),legacy_generation=owner['generation'])
+    else: raise ValueError('unknown administrative command')
+    return backend.admin_status()
+
+
+def serve(backend=None, runtime=identity.RUNTIME, manifest_path=identity.MANIFEST, stop=None, verify=None):
+    from .trade_backend import TradeBackend
+    from .tradedesk import get_tradedesk
+    from .spotdesk import get_spotdesk
+    from . import execution_owner  # needed as an actually loaded ownership gate
+    if backend is None:
+        backend=TradeBackend(get_tradedesk(),identity.STATE,get_spotdesk(),runtime_dir=runtime,fence_check=verify_stopped)
+    if stop is None:
+        stop=threading.Event()
+        for sig in (signal.SIGTERM,signal.SIGINT): signal.signal(sig,lambda *_:stop.set())
+    manifest=identity.origin_json(manifest_path.read_text())
+    policy_path = manifest_path.with_name('frontends.json')
+    boot_surfaces = identity.required_surfaces(policy_path)
+    epoch_id = uuid.uuid4().hex
+    boot_epoch = json.dumps(epoch_id)  # Existing report format binds the exact epoch file text.
+    # Readiness only. Never use this map for write admission, ownership or authority.
+    startup_peers={};peer_lock=threading.Lock()
+    def remember(role,value):
+        with peer_lock:startup_peers[role]=value
+    def deployment_checks():
+        verify_stopped()  # All legacy writers, independent of the origin policy.
+        if identity.required_surfaces(policy_path) != boot_surfaces:
+            raise RuntimeError('frontend policy changed; backend restart required')
+        reports=verify_migrated(manifest, runtime, surfaces=boot_surfaces, epoch=boot_epoch)
+        with peer_lock:require_startup_peers(reports,startup_peers,boot_epoch)
+        return reports
+    readiness_check = verify or deployment_checks
+    from functools import partial
+    admission = partial(verify_write_peer, manifest=manifest, manifest_path=manifest_path,
+                        runtime=runtime, surfaces=boot_surfaces, epoch=boot_epoch, remember=remember)
+    backend.start(write_admission=admission)  # lock state before replacing runtime artifacts
+    admin=runtime/'admin.sock'
+    try:
+        identity.private_json(runtime/'epoch',epoch_id)
+        identity.record('backend',manifest_path,runtime,epoch=boot_epoch)
+        admin.unlink(missing_ok=True)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
+            server.bind(str(admin)); admin.chmod(0o600); server.listen(4); server.settimeout(0.2)
+            while not stop.is_set():
+                try: conn,_=server.accept()
+                except socket.timeout: continue
+                with conn:
+                    conn.settimeout(2)
+                    try:
+                        peer,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                        if uid!=0: raise PermissionError('operator UID required')
+                        # Same-UID service scripts must not acquire authority through the admin plane.
+                        groups=Path(f'/proc/{peer}/cgroup').read_text().splitlines()
+                        units={unit for _,unit in (*UNITS.values(),*MIGRATED.values())}
+                        if not groups or any(units.intersection(row.split(':',2)[-1].split('/')) for row in groups):
+                            raise PermissionError('frontend service is not an operator')
+                        msg=json.loads(_line(conn,8192)); data=control(backend,msg,readiness_check)
+                        response={'ok':True,'result':data}
+                    except Exception as exc: response={'ok':False,'error':str(exc)}
+                    try: conn.sendall(json.dumps(response).encode()+b'\n')
+                    except OSError: pass
+    finally:
+        admin.unlink(missing_ok=True); backend.stop()
+
+
+def require_startup_peers(reports,peers,epoch):
+    from installer import release_namespace
+    for role,surfaces in identity.FRONTEND_SURFACES.items():
+        for surface in surfaces:
+            if surface in reports:
+                r=reports[surface]
+                pid=r['pid'];unit=release_namespace.frontend_unit(role,pid,_peer_cgroup(pid)) if release_namespace.captured() else None
+                if peers.get(role)!=(pid,r['generation'],epoch,unit):raise RuntimeError('missing current frontend socket observation')
+
+
+def _line(conn,limit):
+    data=b''
+    while b'\n' not in data:
+        buf=conn.recv(min(4096,limit-len(data))) if len(data)<limit else b''
+        if not buf: raise ValueError('incomplete or oversized administrative frame')
+        data+=buf
+    return data.split(b'\n',1)[0]
+
+
+def admin_call(message,runtime=identity.RUNTIME):
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
+        conn.settimeout(15); conn.connect(str(runtime/'admin.sock')); conn.sendall(json.dumps(message).encode()+b'\n'); response=json.loads(_line(conn,1024*1024))
+    if not response.get('ok'): raise RuntimeError(response.get('error','operator request refused'))
+    return response['result']
+
+
+def restore_legacy(expected_generation, *, restore=False, state=identity.STATE, probe=None, run=None):
+    """Offline operator transfer receipt. Never unmask a unit without holding both locks."""
+    from . import execution_owner as authority
+    from .trade_backend import release_ownership
+    owner=state/'owner.json'
+    with authority.file_lock(state/'owner.lock'), authority.transition(owner):
+        if probe is None:
+            verify_stopped()
+            verify_stopped(lambda role:unit_state(role,MIGRATED), units=MIGRATED, require_mask=False)
+        else: probe()
+        record=authority.load_owner(owner)
+        if not record or record['owner']!='legacy' or record['generation']!=expected_generation:
+            raise RuntimeError('legacy generation does not match transferred generation')
+        release_ownership(state)  # inspects the locked authoritative journal; unreadable/missing fails closed
+        if restore:
+            for action in ('unmask','start'):
+                for scope,unit in UNITS.values():
+                    cmd=['/usr/bin/systemctl']+(['--user'] if scope=='user' else [])+[action, unit]
+                    (run or subprocess.run)(cmd, check=True, timeout=90, stdin=subprocess.DEVNULL,
+                                             env={'PATH':'/usr/bin:/bin','XDG_RUNTIME_DIR':'/run/user/0'})
+        return {'mode':'legacy','generation':record['generation'],'restored':restore}
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__); sub=parser.add_subparsers(dest='command',required=True)
+    for name in ('serve','init-legacy','acquire','reclaim','enable-live','drain','status','origins','transfer'): sub.add_parser(name)
+    for name in ('verify-legacy','restore-legacy'): sub.add_parser(name).add_argument('generation')
+    manifest=sub.add_parser('manifest'); manifest.add_argument('--repo',type=Path,required=True); manifest.add_argument('--revision',required=True);manifest.add_argument('--release-root',type=Path,required=True);manifest.add_argument('--out',type=Path,required=True)
+    rec=sub.add_parser('reconcile'); rec.add_argument('operation_id'); rec.add_argument('--outcome',choices=['accepted','rejected']);rec.add_argument('--evidence',help='non-secret case or venue receipt reference; never supply credentials')
+    args=parser.parse_args(); os.umask(0o077)
+    try:
+        if args.command=='manifest': identity.private_json(args.out,identity.make_manifest(args.repo,args.revision,args.release_root))
+        elif args.command in ('verify-legacy','restore-legacy'):
+            print(json.dumps(restore_legacy(args.generation,restore=args.command=='restore-legacy')))
+        elif args.command=='init-legacy':
+            from .execution_owner import initialize_legacy
+            verify_stopped(); initialize_legacy()
+        elif args.command=='serve': serve()
+        else:
+            if args.command=='reconcile' and bool(args.outcome)!=bool(args.evidence): parser.error('outcome and evidence must be supplied together')
+            print(json.dumps(admin_call(vars(args)),sort_keys=True))
+    except (OSError,RuntimeError,ValueError,subprocess.SubprocessError) as exc:
+        print('refused: '+str(exc),file=sys.stderr);return 1
+    return 0
+
+
+if __name__=='__main__': raise SystemExit(main())
